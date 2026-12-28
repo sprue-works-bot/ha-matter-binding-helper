@@ -1343,19 +1343,16 @@ async def repair_group_bindings(
     bindings = await get_bindings(hass, node_id, endpoint_id)
 
     for binding in bindings:
-        # Only groupcast bindings (have a target group and a concrete cluster).
+        # Only groupcast bindings; cluster_id None is "any cluster".
         if binding.target_group_id is None:
-            continue
-        if binding.cluster_id is None:
-            _LOGGER.debug("repair_group_bindings: skipping wildcard-cluster binding")
             continue
 
         _LOGGER.info(
-            "repair_group_bindings: re-provisioning node %s ep %s -> group %s cluster 0x%04X",
+            "repair_group_bindings: re-provisioning node %s ep %s -> group %s (%s)",
             node_id,
             endpoint_id,
             binding.target_group_id,
-            binding.cluster_id,
+            format_cluster(binding.cluster_id),
         )
         result = await provision_group_for_binding(
             hass=hass,

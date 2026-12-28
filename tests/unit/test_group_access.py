@@ -16,6 +16,9 @@ from custom_components.matter_binding_helper.matter.acl import (
     group_acl_entry_exists,
     provision_group_acl,
 )
+from custom_components.matter_binding_helper.matter.bindings import (
+    repair_group_bindings,
+)
 from custom_components.matter_binding_helper.matter.group_store import get_group_store
 from custom_components.matter_binding_helper.matter.groups import (
     add_to_group,
@@ -192,3 +195,18 @@ async def test_warning_reaches_the_panel(hass, fake):
     assert msg_id == 7
     assert payload["success"] is True
     assert "Repair" in payload["warning"]
+
+
+# --- Repair ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_repair_grants_access_for_an_any_cluster_binding(hass, fake):
+    assert (await add_to_group(hass, GROUP, LIGHT, 1)).success
+    fake.set_bindings(SWITCH, 2, [{"group": GROUP, "cluster": None}])
+    assert _group_targets(fake) == []
+
+    results = await repair_group_bindings(hass, SWITCH, 2)
+
+    assert [r["success"] for r in results] == [True]
+    assert group_acl_entry_exists(_acl(fake), GROUP, None, 1)
