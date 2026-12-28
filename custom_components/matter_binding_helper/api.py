@@ -1440,7 +1440,7 @@ async def ws_add_to_group(
         hass, msg["group_id"], msg["node_id"], msg["endpoint_id"]
     )
     if result.success:
-        connection.send_result(msg["id"], {"success": True})
+        connection.send_result(msg["id"], {"success": True, "warning": result.warning})
     else:
         connection.send_error(
             msg["id"], result.error_code or "add_failed", result.message

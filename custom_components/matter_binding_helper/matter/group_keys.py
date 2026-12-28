@@ -643,6 +643,7 @@ async def provision_group_key(
                 f"Provisioned group key for group {group_id} on node {node_id} "
                 "(write not confirmed via readback)"
             ),
+            warning=f"Node {node_id} didn't confirm the group's key",
         )
     except Exception as err:
         _LOGGER.exception(

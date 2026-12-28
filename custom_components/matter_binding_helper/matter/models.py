@@ -157,6 +157,9 @@ class GroupOperationResult:
     message: str
     error_code: str | None = None
     group_id: int | None = None  # the (possibly auto-allocated) group id
+    # Set when the operation succeeded but something about it needs attention, so
+    # the caller can surface it.
+    warning: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -165,6 +168,7 @@ class GroupOperationResult:
             "message": self.message,
             "error_code": self.error_code,
             "group_id": self.group_id,
+            "warning": self.warning,
         }
 
 

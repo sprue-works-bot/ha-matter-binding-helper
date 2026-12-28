@@ -190,6 +190,16 @@ async def test_unreadable_key_mappings_are_not_written(hass, fake, is_added):
     assert fake.group_key_map(LAMP) == [(GROUP, KEY_SET), (9, KEY_SET + 8)]
 
 
+@pytest.mark.asyncio
+async def test_a_key_that_is_not_confirmed_comes_with_a_warning(hass, fake):
+    fake.on_write[(LAMP, GROUP_KEY_MAP_PATH)] = lambda _value: []
+
+    result = await provision_group_key(hass, LAMP, GROUP, KEY_SET, "ab" * 16)
+
+    assert result.success
+    assert "didn't confirm" in result.warning
+
+
 # --- bindings ----------------------------------------------------------------
 
 

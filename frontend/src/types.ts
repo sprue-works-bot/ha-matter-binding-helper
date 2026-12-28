@@ -132,6 +132,8 @@ export interface ListGroupsResponse {
 
 export interface SuccessResponse {
   success: boolean;
+  /** Set when a follow-up step failed although the operation succeeded. */
+  warning?: string | null;
 }
 
 // Error types for Matter operations

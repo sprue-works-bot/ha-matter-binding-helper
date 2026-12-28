@@ -835,8 +835,14 @@ export class MatterBindingPanel extends LitElement {
     const { nodeId, endpointId } = e.detail;
     this._actionInProgress = "group-member";
     try {
-      await api.addToGroup(this.hass, groupId, nodeId, endpointId);
+      const { warning } = await api.addToGroup(
+        this.hass,
+        groupId,
+        nodeId,
+        endpointId
+      );
       await this._refreshManagedGroup(groupId);
+      if (warning) this._error = warning;
     } catch (err) {
       this._error = `Failed to add member: ${this._extractErrorMessage(err)}`;
     } finally {

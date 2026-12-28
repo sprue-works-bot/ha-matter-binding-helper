@@ -328,4 +328,5 @@ async def test_result_to_dict_is_serializable(demo_hass):
         "message": result.message,
         "error_code": None,
         "group_id": 5,
+        "warning": None,
     }
