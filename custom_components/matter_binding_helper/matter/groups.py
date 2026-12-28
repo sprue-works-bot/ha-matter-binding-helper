@@ -354,6 +354,8 @@ async def add_member(
     record: GroupRecord,
     node_id: int,
     endpoint_id: int,
+    *,
+    needs_confirmed_key: bool = False,
 ) -> GroupOperationResult:
     """Make an endpoint a member, without any access for the group."""
     group_id = record.group_id
@@ -363,6 +365,12 @@ async def add_member(
     )
     if not key_result.success:
         return key_result
+    if needs_confirmed_key and key_result.warning:
+        return GroupOperationResult(
+            success=False,
+            message=key_result.warning,
+            error_code=GROUP_DEVICE_ERROR_CODE,
+        )
 
     # 2. Add the endpoint to the group via the Groups cluster.
     try:

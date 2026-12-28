@@ -20,7 +20,12 @@ from .demo import (
 )
 from .groups import provision_group_for_binding, teardown_group_for_binding
 from .locks import serialized
-from .models import BindingEntry, BindingVerificationResult, OperationErrorType
+from .models import (
+    BindingEntry,
+    BindingReplacement,
+    BindingVerificationResult,
+    OperationErrorType,
+)
 from .utils import (
     binding_matches,
     check_node_available,
@@ -874,6 +879,66 @@ def _binding_fields(bindings: list[BindingEntry]) -> list[dict[str, int | None]]
     ]
 
 
+async def replace_bindings(
+    client: MatterClient,
+    node_id: int,
+    endpoint_id: int,
+    before: list[BindingEntry],
+    wanted: list[BindingEntry],
+) -> BindingReplacement:
+    """Write an endpoint's whole Binding list, and say what it holds afterwards.
+
+    The caller holds the endpoint's Binding lock and has read ``before`` from the
+    device. A write that goes wrong can cost the switch bindings it had, so the old
+    ones are then written back once.
+    """
+
+    async def _write(bindings: list[BindingEntry]) -> list[BindingEntry] | None:
+        """Returns what the device holds then; None if it can't be read."""
+        try:
+            ok, found = await write_fabric_scoped_list(
+                client,
+                node_id,
+                f"{endpoint_id}/{CLUSTER_BINDING}/0",
+                _binding_fields(bindings),
+                BINDING_TAGS,
+                lambda found: _has_same_bindings(found, bindings),
+                read_entries=lambda: _try_read_bindings(client, node_id, endpoint_id),
+            )
+            if ok:
+                return found
+        except Exception as err:  # noqa: BLE001 - any SDK error; the read decides
+            _LOGGER.warning(
+                "replace_bindings: writing to node %s ep %s failed: %s",
+                node_id,
+                endpoint_id,
+                err,
+            )
+        return await _try_read_bindings(client, node_id, endpoint_id)
+
+    if _has_same_bindings(before, wanted):
+        return BindingReplacement(True, "The switch was already set up", before, before)
+    after = await _write(wanted)
+    if _has_same_bindings(after, wanted):
+        return BindingReplacement(
+            True, "The switch now controls the group", before, after
+        )
+    if after is None:
+        message = (
+            "The switch stopped answering, so it isn't known which bindings it has now"
+        )
+    elif all(b in after for b in before):
+        message = "The switch refused the change and kept its old bindings"
+    else:
+        after = await _write(before)
+        message = "The switch lost bindings during the change, " + (
+            "so its old ones were written back"
+            if _has_same_bindings(after, before)
+            else "and writing its old ones back failed"
+        )
+    return BindingReplacement(False, message, before, after)
+
+
 def _has_same_bindings(
     found: list[BindingEntry] | None, bindings: list[BindingEntry]
 ) -> bool:
@@ -933,6 +998,50 @@ def _still_bound_targets(
         for b in others
         if b.target_node_id == target_node_id
     ]
+
+
+async def revoke_unicast_access(
+    hass: HomeAssistant,
+    client: Any,
+    source_node_id: int,
+    source_endpoint_id: int,
+    target_node_id: int,
+    target_endpoint_id: int,
+    cluster_ids: list[int | None],
+    remaining: list[BindingEntry],
+) -> None:
+    """Revoke what deleted bindings from a source to one target needed.
+
+    ``cluster_ids`` are the deleted bindings' clusters. A wildcard binding (None)
+    provisioned an any-cluster grant; only that one is removed for it, never other
+    bindings' cluster-specific grants. Grants that the source's ``remaining``
+    bindings still rely on are kept. Best effort: the bindings are gone already.
+    """
+    still_required = _still_bound_targets(
+        client, source_node_id, source_endpoint_id, remaining, target_node_id
+    )
+    for cluster_id in cluster_ids:
+        _LOGGER.info(
+            "Removing ACL (%s) from target node %s for source node %s",
+            format_cluster(cluster_id),
+            target_node_id,
+            source_node_id,
+        )
+        result = await remove_acl_entry(
+            hass=hass,
+            node_id=target_node_id,
+            source_node_id=source_node_id,
+            target_endpoint_id=target_endpoint_id,
+            cluster_id=cluster_id,
+            wildcard_cluster_only=cluster_id is None,
+            still_required=still_required,
+        )
+        if not result.success:
+            _LOGGER.warning(
+                "ACL removal on node %s failed: %s (binding was still deleted)",
+                target_node_id,
+                result.message,
+            )
 
 
 @serialized(_binding_path, node_arg="source_node_id")
@@ -1120,40 +1229,16 @@ async def delete_binding(
             and target_endpoint_id is not None
             and deleted_bindings
         ):
-            # Clean up the grant of every deleted binding's cluster. A wildcard
-            # binding (cluster None) provisioned an any-cluster grant; remove
-            # only that one, never other bindings' cluster-specific grants.
-            # Grants the source's remaining bindings still rely on are kept.
-            still_required = _still_bound_targets(
+            await revoke_unicast_access(
+                hass,
                 client,
                 source_node_id,
                 source_endpoint_id,
-                filtered_bindings,
                 target_node_id,
+                target_endpoint_id,
+                _clusters_to_clean(cluster_id, deleted_bindings),
+                filtered_bindings,
             )
-            for acl_cluster_id in _clusters_to_clean(cluster_id, deleted_bindings):
-                _LOGGER.info(
-                    "delete_binding: Removing ACL (%s) from target node %s "
-                    "for source node %s",
-                    format_cluster(acl_cluster_id),
-                    target_node_id,
-                    source_node_id,
-                )
-                acl_result = await remove_acl_entry(
-                    hass=hass,
-                    node_id=target_node_id,
-                    source_node_id=source_node_id,
-                    target_endpoint_id=target_endpoint_id,
-                    cluster_id=acl_cluster_id,
-                    wildcard_cluster_only=acl_cluster_id is None,
-                    still_required=still_required,
-                )
-                if not acl_result.success:
-                    _LOGGER.warning(
-                        "delete_binding: ACL removal failed: %s "
-                        "(binding was still deleted)",
-                        acl_result.message,
-                    )
 
         # Revoke the group's access if that was the last binding to it
         elif remove_group and target_group_id is not None and deleted_bindings:

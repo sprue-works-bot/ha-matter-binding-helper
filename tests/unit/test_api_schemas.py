@@ -38,14 +38,23 @@ def _kind(field: str) -> str | None:
     return None
 
 
+def _flatten(schema, prefix=""):
+    """A schema's fields, including those of the objects in its lists."""
+    for marker, validator in schema.items():
+        name = f"{prefix}{marker}"
+        if isinstance(validator, list) and isinstance(validator[0], dict):
+            yield from _flatten(validator[0], f"{name}.")
+        else:
+            yield name, validator
+
+
 def _id_fields():
     with patch.object(websocket_api, "async_register_command") as register:
         asyncio.run(api.async_setup(MagicMock()))
     fields = []
     for call in register.call_args_list:
         handler = call.args[1]
-        for marker, validator in handler._ws_schema.items():
-            name = str(marker)
+        for name, validator in _flatten(handler._ws_schema):
             kind = _kind(name)
             if kind:
                 fields.append(
@@ -80,3 +89,35 @@ def test_id_field_accepts_valid(name, kind, validator):
         result = _check(name, validator, value)
         expected = int(value)
         assert result == ([expected] if name == "clusters" else expected)
+
+
+def test_bind_lights_takes_the_bindings_as_the_panel_sees_them():
+    """A binding has a light or a group as its target; the other fields are null."""
+    schema = vol.Schema(api.ws_bind_lights._ws_schema, extra=vol.ALLOW_EXTRA)
+    light = {"node_id": 2, "endpoint_id": 1}
+    to_light = {
+        "target_node_id": 2,
+        "target_endpoint_id": 1,
+        "target_group_id": None,
+        "cluster_id": 6,
+    }
+    to_group = {
+        "target_node_id": None,
+        "target_endpoint_id": None,
+        "target_group_id": 1,
+        "cluster_id": None,
+    }
+    message = {
+        "type": "matter_binding_helper/bind_lights",
+        "source_node_id": 4,
+        "source_endpoint_id": 2,
+        "lights": [light],
+        "group_name": "Den",
+    }
+
+    assert schema(message)["replace"] == []
+    assert schema({**message, "replace": [to_light, to_group]})
+    with pytest.raises(vol.Invalid):
+        schema({**message, "group_id": 1})  # a group or a name, not both
+    with pytest.raises(vol.Invalid):
+        schema({**message, "replace": [{"target_node_id": 2}]})

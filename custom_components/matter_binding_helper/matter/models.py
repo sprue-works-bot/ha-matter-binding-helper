@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -51,6 +51,28 @@ class BindingEntry:
             "target_endpoint_id": self.target_endpoint_id,
             "target_group_id": self.target_group_id,
         }
+
+
+@dataclass
+class BindingReplacement:
+    """What became of a switch's Binding list when some were to be replaced."""
+
+    success: bool
+    message: str
+    before: list[BindingEntry]
+    after: list[BindingEntry] | None  # None: the switch couldn't be read
+
+    @property
+    def removed(self) -> list[BindingEntry]:
+        """Earlier bindings the switch no longer has."""
+        return [
+            b for b in self.before if self.after is not None and b not in self.after
+        ]
+
+    @property
+    def kept(self) -> list[BindingEntry]:
+        """Earlier bindings the switch still has."""
+        return [b for b in self.before if self.after is not None and b in self.after]
 
 
 @dataclass
@@ -169,6 +191,39 @@ class GroupOperationResult:
             "error_code": self.error_code,
             "group_id": self.group_id,
             "warning": self.warning,
+        }
+
+
+@dataclass
+class LightBindingResult:
+    """Whether one light joined when a room was bound."""
+
+    node_id: int
+    endpoint_id: int
+    success: bool
+    message: str
+
+
+@dataclass
+class RoomBindingResult:
+    """Outcome of binding a switch to a room's lights."""
+
+    group_id: int | None  # None: a new group was dropped again
+    lights: list[LightBindingResult]
+    switch: BindingReplacement
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        after = self.switch.after
+        return {
+            "success": self.switch.success and all(li.success for li in self.lights),
+            "group_id": self.group_id,
+            "lights": [asdict(li) for li in self.lights],
+            "switch": {"success": self.switch.success, "message": self.switch.message},
+            "removed": [b.to_dict() for b in self.switch.removed],
+            "kept": [b.to_dict() for b in self.switch.kept],
+            # None: the switch couldn't be read
+            "bindings_left": None if after is None else len(after),
         }
 
 

@@ -232,6 +232,19 @@ async def read_group_key_map(client: Any, node_id: int) -> list[dict[str, int]]:
     )
 
 
+async def read_group_table(client: Any, node_id: int) -> set[tuple[int, int]]:
+    """The node's group memberships as (group_id, endpoint_id) pairs.
+
+    Raises DeviceReadError if the device's GroupTable can't be read.
+    """
+    return {
+        (int(group_id), int(endpoint_id))
+        for entry in await read_own_entries(client, node_id, GROUP_TABLE_PATH)
+        if (group_id := struct_field(entry, "groupId", 1)) is not None
+        for endpoint_id in struct_field(entry, "endpoints", 2) or []
+    }
+
+
 async def _read_key_set_indices(client: Any, node_id: int) -> list[int] | None:
     """Return the node's key set ids via ``KeySetReadAllIndices`` (None on error)."""
     try:

@@ -107,6 +107,9 @@ from .matter.proprietary import (
     get_proprietary_attributes,
 )
 
+# Room binding - bind a switch to a room's lights in one step
+from .matter.room_binding import RoomBindingError, bind_lights
+
 # Thermostat - schedule operations
 from .matter.thermostat import (
     clear_thermostat_schedule,
@@ -147,11 +150,13 @@ __all__ = [
     "MatterClientProtocol",
     "OperationErrorType",
     "RealMatterClient",
+    "RoomBindingError",
     "ScheduleTransition",
     "WeeklySchedule",
     "acl_entry_exists",
     "add_acl_entry",
     "add_to_group",
+    "bind_lights",
     "binding_matches",
     "build_acl_entry_for_binding",
     "check_node_available",
