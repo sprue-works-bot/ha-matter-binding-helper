@@ -55,6 +55,19 @@ describe("GroupsTab", () => {
       expect(header?.textContent).toContain("Matter Groups");
     });
 
+    it("offers to bind a room", async () => {
+      element = await fixture<GroupsTab>(html`
+        <matter-groups-tab .groups=${[]}></matter-groups-tab>
+      `);
+      const { events } = captureEvents(element, "bind-room-click");
+
+      queryShadowAll<HTMLButtonElement>(element, ".header-actions button")
+        .find((b) => b.textContent?.trim() === "Bind a room")!
+        .click();
+
+      expect(events).toHaveLength(1);
+    });
+
     it("shows loading state", async () => {
       element = await fixture<GroupsTab>(html`
         <matter-groups-tab .loading=${true}></matter-groups-tab>

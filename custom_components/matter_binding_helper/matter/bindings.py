@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import HomeAssistant
@@ -19,7 +20,12 @@ from .demo import (
 )
 from .groups import provision_group_for_binding, teardown_group_for_binding
 from .locks import serialized
-from .models import BindingEntry, BindingVerificationResult, OperationErrorType
+from .models import (
+    BindingEntry,
+    BindingReplacement,
+    BindingVerificationResult,
+    OperationErrorType,
+)
 from .utils import (
     binding_matches,
     check_node_available,
@@ -28,14 +34,19 @@ from .utils import (
     parse_error_type,
 )
 from .wire import (
+    DeviceReadError,
     accessing_fabric_index,
     cached_fabric_index,
     is_other_fabric,
+    read_own_entries,
     write_fabric_scoped_list,
 )
 
 # Binding TargetStruct field name -> TLV tag.
 BINDING_TAGS = {"node": 1, "group": 2, "endpoint": 3, "cluster": 4}
+# How long to let the node cache catch up with an endpoint's new bindings.
+NODE_CACHE_TIMEOUT = 5  # seconds
+NODE_CACHE_INTERVAL = 0.5  # seconds
 
 if TYPE_CHECKING:
     from matter_server.client import MatterClient
@@ -86,8 +97,8 @@ async def read_bindings_strict(
     """Read bindings for a node endpoint, raising BindingReadError on failure.
 
     Unlike get_bindings (lenient, for display), a failed read is never reported
-    as "no bindings". Use this before a read-modify-write of the Binding list,
-    where mistaking a failed read for an empty list would erase every binding.
+    as "no bindings". It can answer from the node cache, so use
+    read_bindings_from_device before changing the list.
     """
     if is_demo_mode(hass):
         return get_demo_bindings(node_id, endpoint_id)
@@ -139,6 +150,49 @@ async def read_bindings_strict(
             f"Unexpected Binding attribute value: {type(result).__name__}"
         )
     return _parse_binding_value(node_id, endpoint_id, result, fabric_index)
+
+
+async def read_bindings_from_device(
+    client: MatterClient, node_id: int, endpoint_id: int
+) -> list[BindingEntry]:
+    """Read our bindings from the device itself, for changing the list.
+
+    The node cache can lag: a binding that it lacks would be lost when the list is
+    written back, and it can seem to confirm a change that the device refused.
+    Raises DeviceReadError if the list can't be read.
+    """
+    return _parse_binding_value(
+        node_id,
+        endpoint_id,
+        await read_own_entries(client, node_id, f"{endpoint_id}/{CLUSTER_BINDING}/0"),
+    )
+
+
+async def _try_read_bindings(
+    client: MatterClient, node_id: int, endpoint_id: int
+) -> list[BindingEntry] | None:
+    """The same, but None if the list can't be read."""
+    try:
+        return await read_bindings_from_device(client, node_id, endpoint_id)
+    except DeviceReadError as err:
+        _LOGGER.info(
+            "Can't read the bindings of node %s ep %s: %s", node_id, endpoint_id, err
+        )
+        return None
+
+
+async def wait_for_node_cache(
+    client: MatterClient,
+    node_id: int,
+    endpoint_id: int,
+    is_done: Callable[[list[BindingEntry]], bool],
+) -> None:
+    """Let the cache show a change: the panel and later changes look there."""
+    for _ in range(int(NODE_CACHE_TIMEOUT / NODE_CACHE_INTERVAL)):
+        cached = _get_bindings_from_node_cache(client, node_id, endpoint_id)
+        if cached is None or is_done(cached):
+            return
+        await asyncio.sleep(NODE_CACHE_INTERVAL)
 
 
 async def get_bindings(
@@ -320,7 +374,8 @@ def _parse_binding_value(
     """Parse a binding attribute value into BindingEntry objects.
 
     With ``fabric_index``, entries carrying another fabric's index are skipped
-    (matter-server reads aren't fabric-filtered).
+    (matter-server reads aren't fabric-filtered). Entries without a target always
+    are: a write that failed can leave some on the device, and they control nothing.
     """
     bindings = []
 
@@ -359,7 +414,7 @@ def _parse_binding_value(
             # Dict format - try multiple key naming conventions. matter.js returns
             # the Binding TargetStruct keyed by numeric TLV tags (node=1, group=2,
             # endpoint=3, cluster=4); python-matter-server uses camelCase names.
-            # Use explicit None check to allow cluster_id=0 (which is falsy but valid)
+            # Use explicit None checks to allow cluster and endpoint 0 (falsy but valid)
             for key in ("Cluster", "cluster", "ClusterId", "clusterId", "4"):
                 if key in binding and binding[key] is not None:
                     cluster_id = binding[key]
@@ -371,13 +426,10 @@ def _parse_binding_value(
                 or binding.get("nodeId")
                 or binding.get("1")
             )
-            target_endpoint = (
-                binding.get("Endpoint")
-                or binding.get("endpoint")
-                or binding.get("EndpointId")
-                or binding.get("endpointId")
-                or binding.get("3")
-            )
+            for key in ("Endpoint", "endpoint", "EndpointId", "endpointId", "3"):
+                if key in binding and binding[key] is not None:
+                    target_endpoint = binding[key]
+                    break
             target_group = (
                 binding.get("Group")
                 or binding.get("group")
@@ -393,6 +445,8 @@ def _parse_binding_value(
             target_endpoint = getattr(binding, "endpoint", None)
             target_group = getattr(binding, "group", None)
 
+        if target_node is None and target_group is None:
+            continue
         entry = BindingEntry(
             node_id=node_id,
             endpoint_id=endpoint_id,
@@ -590,10 +644,10 @@ async def create_binding(
         # Get current bindings. The write below replaces the whole list, so a
         # failed read must abort rather than be mistaken for "no bindings".
         try:
-            current_bindings = await read_bindings_strict(
-                hass, source_node_id, source_endpoint_id
+            current_bindings = await read_bindings_from_device(
+                client, source_node_id, source_endpoint_id
             )
-        except BindingReadError as err:
+        except DeviceReadError as err:
             _LOGGER.warning(
                 "create_binding: could not read existing bindings on node %s "
                 "ep %s; not writing to avoid erasing them: %s",
@@ -615,56 +669,24 @@ async def create_binding(
         _LOGGER.debug(
             "create_binding: Current bindings count: %d", len(current_bindings)
         )
-        already_exists = any(
-            b.cluster_id == cluster_id
-            and b.target_node_id == target_node_id
-            and b.target_endpoint_id == target_endpoint_id
-            and b.target_group_id == target_group_id
-            for b in current_bindings
+        new_binding = BindingEntry(
+            node_id=source_node_id,
+            endpoint_id=source_endpoint_id,
+            cluster_id=cluster_id,
+            target_node_id=target_node_id,
+            target_endpoint_id=target_endpoint_id,
+            target_group_id=target_group_id,
         )
-
-        # Targets to write: existing bindings plus the new one. Kept as plain
-        # field tuples so the list can be rendered in either key format below.
-        targets = [
-            {
-                "cluster": b.cluster_id,
-                "node": b.target_node_id,
-                "endpoint": b.target_endpoint_id,
-                "group": b.target_group_id,
-            }
-            for b in current_bindings
-        ]
-        if not already_exists:
-            targets.append(
-                {
-                    "cluster": cluster_id,
-                    "node": target_node_id,
-                    "endpoint": target_endpoint_id,
-                    "group": target_group_id,
-                }
-            )
+        already_exists = new_binding in current_bindings
+        intended = [*current_bindings, *([] if already_exists else [new_binding])]
 
         # Write the binding attribute. Binding is a fabric-scoped list-of-struct;
-        # wire owns the camelCase/tag-key + fabricIndex + cache-lag handling.
-        # Verify through get_bindings (node cache) — the same source the rest of
-        # the integration reads.
+        # wire owns the camelCase/tag-key + fabricIndex handling.
         attribute_path = f"{source_endpoint_id}/{CLUSTER_BINDING}/0"
         _LOGGER.info("create_binding: Writing to attribute path: %s", attribute_path)
 
-        async def _read_bindings() -> list[BindingEntry]:
-            return await get_bindings(hass, source_node_id, source_endpoint_id)
-
-        def _has_new_binding(read_back: list[BindingEntry]) -> bool:
-            return any(
-                binding_matches(
-                    b,
-                    target_node_id,
-                    target_endpoint_id,
-                    target_group_id,
-                    cluster_id,
-                )
-                for b in read_back
-            )
+        def _is_created(found: list[BindingEntry] | None) -> bool:
+            return _has_same_bindings(found, intended)
 
         if already_exists:
             # Idempotent: an identical entry would only waste a binding slot.
@@ -679,10 +701,12 @@ async def create_binding(
                 client,
                 source_node_id,
                 attribute_path,
-                targets,
+                _binding_fields(intended),
                 BINDING_TAGS,
-                _has_new_binding,
-                read_entries=_read_bindings,
+                _is_created,
+                read_entries=lambda: _try_read_bindings(
+                    client, source_node_id, source_endpoint_id
+                ),
             )
             if not persisted:
                 _LOGGER.warning(
@@ -700,6 +724,9 @@ async def create_binding(
                     bindings_found=len(current_bindings),
                     error_type=OperationErrorType.DEVICE_REJECTED,
                 )
+            await wait_for_node_cache(
+                client, source_node_id, source_endpoint_id, _is_created
+            )
 
         # Provisioning failures don't fail the create: the binding is already
         # on the device, and reporting failure would invite retries against a
@@ -787,15 +814,11 @@ async def create_binding(
                 )
 
             # Check if our new binding is present
-            read_bindings = await get_bindings(hass, source_node_id, source_endpoint_id)
-            binding_found = any(
-                binding_matches(
-                    b, target_node_id, target_endpoint_id, target_group_id, cluster_id
-                )
-                for b in read_bindings
+            read_bindings = (
+                await _try_read_bindings(client, source_node_id, source_endpoint_id)
+                or []
             )
-
-            if binding_found:
+            if new_binding in read_bindings:
                 _LOGGER.info("create_binding: Binding verified successfully on device")
                 return BindingVerificationResult(
                     success=True,
@@ -828,7 +851,7 @@ async def create_binding(
                 if already_exists
                 else "Binding written (verification skipped)"
             ),
-            bindings_found=len(targets),
+            bindings_found=len(intended),
             warning=warning,
         )
 
@@ -841,6 +864,89 @@ async def create_binding(
             message=get_user_friendly_error(error_type, err),
             error_type=error_type,
         )
+
+
+def _binding_fields(bindings: list[BindingEntry]) -> list[dict[str, int | None]]:
+    """Logical name→value fields of bindings for write_fabric_scoped_list."""
+    return [
+        {
+            "cluster": b.cluster_id,
+            "node": b.target_node_id,
+            "endpoint": b.target_endpoint_id,
+            "group": b.target_group_id,
+        }
+        for b in bindings
+    ]
+
+
+async def replace_bindings(
+    client: MatterClient,
+    node_id: int,
+    endpoint_id: int,
+    before: list[BindingEntry],
+    wanted: list[BindingEntry],
+) -> BindingReplacement:
+    """Write an endpoint's whole Binding list, and say what it holds afterwards.
+
+    The caller holds the endpoint's Binding lock and has read ``before`` from the
+    device. A write that goes wrong can cost the switch bindings it had, so the old
+    ones are then written back once.
+    """
+
+    async def _write(bindings: list[BindingEntry]) -> list[BindingEntry] | None:
+        """Returns what the device holds then; None if it can't be read."""
+        try:
+            ok, found = await write_fabric_scoped_list(
+                client,
+                node_id,
+                f"{endpoint_id}/{CLUSTER_BINDING}/0",
+                _binding_fields(bindings),
+                BINDING_TAGS,
+                lambda found: _has_same_bindings(found, bindings),
+                read_entries=lambda: _try_read_bindings(client, node_id, endpoint_id),
+            )
+            if ok:
+                return found
+        except Exception as err:  # noqa: BLE001 - any SDK error; the read decides
+            _LOGGER.warning(
+                "replace_bindings: writing to node %s ep %s failed: %s",
+                node_id,
+                endpoint_id,
+                err,
+            )
+        return await _try_read_bindings(client, node_id, endpoint_id)
+
+    if _has_same_bindings(before, wanted):
+        return BindingReplacement(True, "The switch was already set up", before, before)
+    after = await _write(wanted)
+    if _has_same_bindings(after, wanted):
+        return BindingReplacement(
+            True, "The switch now controls the group", before, after
+        )
+    if after is None:
+        message = (
+            "The switch stopped answering, so it isn't known which bindings it has now"
+        )
+    elif all(b in after for b in before):
+        message = "The switch refused the change and kept its old bindings"
+    else:
+        after = await _write(before)
+        message = "The switch lost bindings during the change, " + (
+            "so its old ones were written back"
+            if _has_same_bindings(after, before)
+            else "and writing its old ones back failed"
+        )
+    return BindingReplacement(False, message, before, after)
+
+
+def _has_same_bindings(
+    found: list[BindingEntry] | None, bindings: list[BindingEntry]
+) -> bool:
+    return (
+        found is not None
+        and len(found) == len(bindings)
+        and all(b in found for b in bindings)
+    )
 
 
 def _clusters_to_clean(
@@ -892,6 +998,50 @@ def _still_bound_targets(
         for b in others
         if b.target_node_id == target_node_id
     ]
+
+
+async def revoke_unicast_access(
+    hass: HomeAssistant,
+    client: Any,
+    source_node_id: int,
+    source_endpoint_id: int,
+    target_node_id: int,
+    target_endpoint_id: int,
+    cluster_ids: list[int | None],
+    remaining: list[BindingEntry],
+) -> None:
+    """Revoke what deleted bindings from a source to one target needed.
+
+    ``cluster_ids`` are the deleted bindings' clusters. A wildcard binding (None)
+    provisioned an any-cluster grant; only that one is removed for it, never other
+    bindings' cluster-specific grants. Grants that the source's ``remaining``
+    bindings still rely on are kept. Best effort: the bindings are gone already.
+    """
+    still_required = _still_bound_targets(
+        client, source_node_id, source_endpoint_id, remaining, target_node_id
+    )
+    for cluster_id in cluster_ids:
+        _LOGGER.info(
+            "Removing ACL (%s) from target node %s for source node %s",
+            format_cluster(cluster_id),
+            target_node_id,
+            source_node_id,
+        )
+        result = await remove_acl_entry(
+            hass=hass,
+            node_id=target_node_id,
+            source_node_id=source_node_id,
+            target_endpoint_id=target_endpoint_id,
+            cluster_id=cluster_id,
+            wildcard_cluster_only=cluster_id is None,
+            still_required=still_required,
+        )
+        if not result.success:
+            _LOGGER.warning(
+                "ACL removal on node %s failed: %s (binding was still deleted)",
+                target_node_id,
+                result.message,
+            )
 
 
 @serialized(_binding_path, node_arg="source_node_id")
@@ -990,7 +1140,9 @@ async def delete_binding(
         )
 
         # Get current bindings
-        current_bindings = await get_bindings(hass, source_node_id, source_endpoint_id)
+        current_bindings = await read_bindings_from_device(
+            client, source_node_id, source_endpoint_id
+        )
 
         # Find the binding(s) being deleted to get cluster_id for ACL cleanup
         deleted_bindings = [
@@ -1030,22 +1182,14 @@ async def delete_binding(
             )
 
         # Rewrite the remaining bindings through wire (same fabric-scoped/tag-key
-        # mechanism as create_binding), verifying the list shrank to the expected
-        # length via get_bindings.
+        # mechanism as create_binding), verifying that only the deleted ones are
+        # gone.
         attribute_path = f"{source_endpoint_id}/{CLUSTER_BINDING}/0"
         _LOGGER.info("delete_binding: Writing to attribute path: %s", attribute_path)
-        targets = [
-            {
-                "cluster": b.cluster_id,
-                "node": b.target_node_id,
-                "endpoint": b.target_endpoint_id,
-                "group": b.target_group_id,
-            }
-            for b in filtered_bindings
-        ]
+        targets = _binding_fields(filtered_bindings)
 
-        async def _read_bindings() -> list[BindingEntry]:
-            return await get_bindings(hass, source_node_id, source_endpoint_id)
+        def _is_deleted(found: list[BindingEntry] | None) -> bool:
+            return _has_same_bindings(found, filtered_bindings)
 
         persisted, _ = await write_fabric_scoped_list(
             client,
@@ -1053,8 +1197,10 @@ async def delete_binding(
             attribute_path,
             targets,
             BINDING_TAGS,
-            lambda read_back: len(read_back) == len(filtered_bindings),
-            read_entries=_read_bindings,
+            _is_deleted,
+            read_entries=lambda: _try_read_bindings(
+                client, source_node_id, source_endpoint_id
+            ),
         )
         if not persisted:
             # Don't touch ACLs/groups: the binding may still be active.
@@ -1072,6 +1218,9 @@ async def delete_binding(
                 bindings_found=len(current_bindings),
                 error_type=OperationErrorType.DEVICE_REJECTED,
             )
+        await wait_for_node_cache(
+            client, source_node_id, source_endpoint_id, _is_deleted
+        )
 
         # Remove ACL entry from target device if requested (for unicast bindings)
         if (
@@ -1080,60 +1229,28 @@ async def delete_binding(
             and target_endpoint_id is not None
             and deleted_bindings
         ):
-            # Clean up the grant of every deleted binding's cluster. A wildcard
-            # binding (cluster None) provisioned an any-cluster grant; remove
-            # only that one, never other bindings' cluster-specific grants.
-            # Grants the source's remaining bindings still rely on are kept.
-            still_required = _still_bound_targets(
+            await revoke_unicast_access(
+                hass,
                 client,
                 source_node_id,
                 source_endpoint_id,
-                filtered_bindings,
                 target_node_id,
+                target_endpoint_id,
+                _clusters_to_clean(cluster_id, deleted_bindings),
+                filtered_bindings,
             )
-            for acl_cluster_id in _clusters_to_clean(cluster_id, deleted_bindings):
-                _LOGGER.info(
-                    "delete_binding: Removing ACL (%s) from target node %s "
-                    "for source node %s",
-                    format_cluster(acl_cluster_id),
-                    target_node_id,
-                    source_node_id,
-                )
-                acl_result = await remove_acl_entry(
-                    hass=hass,
-                    node_id=target_node_id,
-                    source_node_id=source_node_id,
-                    target_endpoint_id=target_endpoint_id,
-                    cluster_id=acl_cluster_id,
-                    wildcard_cluster_only=acl_cluster_id is None,
-                    still_required=still_required,
-                )
-                if not acl_result.success:
-                    _LOGGER.warning(
-                        "delete_binding: ACL removal failed: %s "
-                        "(binding was still deleted)",
-                        acl_result.message,
-                    )
 
-        # Tear down group-auth ACL for a deleted groupcast binding
+        # Revoke the group's access if that was the last binding to it
         elif remove_group and target_group_id is not None and deleted_bindings:
-            for group_cluster_id in _clusters_to_clean(cluster_id, deleted_bindings):
-                _LOGGER.info(
-                    "delete_binding: Tearing down groupcast binding to group %s (%s)",
-                    target_group_id,
-                    format_cluster(group_cluster_id),
+            group_result = await teardown_group_for_binding(
+                hass=hass, group_id=target_group_id
+            )
+            if not group_result.success:
+                _LOGGER.warning(
+                    "delete_binding: group teardown failed: %s "
+                    "(binding was still deleted)",
+                    group_result.message,
                 )
-                group_result = await teardown_group_for_binding(
-                    hass=hass,
-                    group_id=target_group_id,
-                    cluster_id=group_cluster_id,
-                )
-                if not group_result.success:
-                    _LOGGER.warning(
-                        "delete_binding: group teardown failed: %s "
-                        "(binding was still deleted)",
-                        group_result.message,
-                    )
 
         # Verify the binding was deleted if requested
         if verify:
@@ -1156,7 +1273,10 @@ async def delete_binding(
                 )
 
             # Check if the binding is gone
-            read_bindings = await get_bindings(hass, source_node_id, source_endpoint_id)
+            read_bindings = (
+                await _try_read_bindings(client, source_node_id, source_endpoint_id)
+                or []
+            )
             binding_still_exists = any(
                 binding_matches(
                     b,
@@ -1300,19 +1420,16 @@ async def repair_group_bindings(
     bindings = await get_bindings(hass, node_id, endpoint_id)
 
     for binding in bindings:
-        # Only groupcast bindings (have a target group and a concrete cluster).
+        # Only groupcast bindings; cluster_id None is "any cluster".
         if binding.target_group_id is None:
-            continue
-        if binding.cluster_id is None:
-            _LOGGER.debug("repair_group_bindings: skipping wildcard-cluster binding")
             continue
 
         _LOGGER.info(
-            "repair_group_bindings: re-provisioning node %s ep %s -> group %s cluster 0x%04X",
+            "repair_group_bindings: re-provisioning node %s ep %s -> group %s (%s)",
             node_id,
             endpoint_id,
             binding.target_group_id,
-            binding.cluster_id,
+            format_cluster(binding.cluster_id),
         )
         result = await provision_group_for_binding(
             hass=hass,

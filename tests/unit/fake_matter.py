@@ -20,8 +20,12 @@ node id), drops entries left without subjects, and still reports success.
 
 from __future__ import annotations
 
+import itertools
+from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 CONSTRAINT_ERROR = 0x87  # 135
 RESOURCE_EXHAUSTED = 0x89  # 137
@@ -29,6 +33,7 @@ NOT_FOUND = 0x8B  # 139
 INVALID_COMMAND = 0x85  # 133
 UNSUPPORTED_ACCESS = 0x7E  # 126
 INVALID_ACTION = 0x80  # 128
+TIMEOUT = 0x94  # 148
 
 GROUP_KEY_MAP_PATH = "0/63/0"
 ACL_PATH = "0/31/0"
@@ -120,6 +125,67 @@ def patch_group_commands(monkeypatch) -> None:
     monkeypatch.setattr(groups, "_remove_group_command", RemoveGroup)
 
 
+BINDING_CLUSTER = 30
+
+
+class CachedEndpoint:
+    """An endpoint in the matter-server node cache.
+
+    Shows the fake device's current Binding list. Set ``cached_bindings`` to a
+    list for a stale cache, or to None for a cache without the attribute.
+    """
+
+    _LIVE = object()
+
+    def __init__(self, fake: FakeMatterClient, node_id: int, endpoint_id: int):
+        self._fake = fake
+        self._key = (node_id, f"{endpoint_id}/{BINDING_CLUSTER}/0")
+        self.clusters = {BINDING_CLUSTER: None}
+        self.cached_bindings: Any = self._LIVE
+
+    def get_attribute_value(self, cluster_id: int, attribute_id: int) -> Any:
+        if (cluster_id, attribute_id) != (BINDING_CLUSTER, 0):
+            return None
+        if self.cached_bindings is not self._LIVE:
+            return self.cached_bindings
+        return self._fake.attrs.get(self._key, [])
+
+
+class _MemStorage:
+    """In-memory stand-in for Home Assistant's storage helper."""
+
+    def __init__(self) -> None:
+        self.saved: Any = None
+
+    async def async_load(self) -> Any:
+        return self.saved
+
+    async def async_save(self, data: Any) -> None:
+        self.saved = data
+
+
+def live_hass(fake: FakeMatterClient) -> MagicMock:
+    """A hass in live mode, connected to ``fake``, with an empty group registry."""
+    from custom_components.matter_binding_helper.const import DOMAIN
+    from custom_components.matter_binding_helper.matter.group_store import (
+        _GROUP_STORE_KEY,
+        GroupStore,
+    )
+
+    keys = itertools.count(1)
+    hass = MagicMock()
+    hass.data = {
+        DOMAIN: {
+            "e1": {"connection": SimpleNamespace(client=fake)},
+            _GROUP_STORE_KEY: GroupStore(
+                hass, store=_MemStorage(), key_factory=lambda: f"{next(keys):032x}"
+            ),
+        }
+    }
+    hass.config_entries.async_entries = lambda domain: []
+    return hass
+
+
 class FakeNode:
     def __init__(self, node_id: int, available: bool = True) -> None:
         self.node_id = node_id
@@ -144,24 +210,71 @@ class FakeMatterClient:
         self._nodes = [FakeNode(n) for n in node_ids]
         self.attrs: dict[tuple[int, str], Any] = {}
         self.acl: dict[int, list[dict[str, Any]]] = {}
+        self.max_acl_entries = 100  # Matter only promises room for four
         # GroupKeyManagement / Groups simulation. Every node starts with only the
         # IPK (key set 0) and a small key-set table, like real devices.
         self.max_key_sets = 3  # including the IPK
         self.key_sets: dict[int, set[int]] = {n: {0} for n in node_ids}
         self.group_table: dict[int, dict[int, set[int]]] = {n: {} for n in node_ids}
         self.commands: list[tuple[int, int, Any]] = []
+        # (node_id, attribute_path) pairs whose device read fails.
+        self.unreadable: set[tuple[int, str]] = set()
+        # Devices that misbehave: what a read answers, given the stored value, and
+        # what a write stores, given the written value. Either may raise.
+        self.on_read: dict[tuple[int, str], Callable[[Any], Any]] = {}
+        self.on_write: dict[tuple[int, str], Callable[[Any], Any]] = {}
+        # (node_id, endpoint_id) -> what AddGroup answers; gets a function that
+        # adds the endpoint and returns the usual answer.
+        self.on_add_group: dict[tuple[int, int], Callable[[Callable], Any]] = {}
+
+    # --- test setup ----------------------------------------------------------
+    def node(self, node_id: int) -> FakeNode:
+        return next(n for n in self._nodes if n.node_id == node_id)
+
+    def set_bindings(
+        self, node_id: int, endpoint_id: int, bindings: list[dict[str, Any]]
+    ) -> CachedEndpoint:
+        """Give an endpoint the Binding cluster, holding ``bindings``."""
+        self.attrs[(node_id, f"{endpoint_id}/{BINDING_CLUSTER}/0")] = [
+            {**b, "fabricIndex": self.fabric} for b in bindings
+        ]
+        endpoint = CachedEndpoint(self, node_id, endpoint_id)
+        self.node(node_id).endpoints[endpoint_id] = endpoint
+        return endpoint
+
+    def cache_acl(self, node_id: int, entries: list[dict[str, Any]]) -> None:
+        """Give the node cache an access list that the device may not have."""
+        node = self.node(node_id)
+        node.endpoints.setdefault(0, SimpleNamespace(clusters={}))
+        node.attributes = {ACL_PATH: entries}
 
     # --- raw client surface -------------------------------------------------
     def get_nodes(self) -> list[FakeNode]:
         return self._nodes
 
     async def read_attribute(self, node_id: int, attribute_path: str) -> Any:
+        if (node_id, attribute_path) in self.unreadable:
+            raise FakeStatusError(TIMEOUT, "Timeout")
+        answer = self._read(node_id, attribute_path)
+        if hook := self.on_read.get((node_id, attribute_path)):
+            answer = {attribute_path: hook(answer[attribute_path])}
+        return answer
+
+    def _read(self, node_id: int, attribute_path: str) -> dict[str, Any]:
         if attribute_path.endswith(
             "/62/5"
         ):  # OperationalCredentials.CurrentFabricIndex
             return {attribute_path: self.fabric}
         if attribute_path.endswith("/31/0"):  # AccessControl.ACL
-            return {attribute_path: list(self.acl.get(node_id, []))}
+            # A device sets the fabric index itself.
+            return {
+                attribute_path: [
+                    e
+                    if e.get("fabricIndex") or e.get("254")
+                    else {**e, "fabricIndex": self.fabric}
+                    for e in self.acl.get(node_id, [])
+                ]
+            }
         if attribute_path == GROUP_TABLE_PATH:
             table = self.group_table.get(node_id, {})
             return {
@@ -174,6 +287,8 @@ class FakeMatterClient:
         return {attribute_path: self.attrs.get((node_id, attribute_path), [])}
 
     async def write_attribute(self, node_id: int, attribute_path: str, value: Any):
+        if hook := self.on_write.get((node_id, attribute_path)):
+            value = hook(value)
         if attribute_path == ACL_PATH:
             return self._write_acl_attribute(node_id, value)
         self.attrs[(node_id, attribute_path)] = value
@@ -269,9 +384,14 @@ class FakeMatterClient:
         if isinstance(command, AddGroup):
             if not any(g == command.groupID for g, _ in self.group_key_map(node_id)):
                 return {"status": UNSUPPORTED_ACCESS, "groupID": command.groupID}
-            table = self.group_table.setdefault(node_id, {})
-            table.setdefault(command.groupID, set()).add(endpoint_id)
-            return {"status": 0, "groupID": command.groupID}
+
+            def add() -> dict[str, int]:
+                table = self.group_table.setdefault(node_id, {})
+                table.setdefault(command.groupID, set()).add(endpoint_id)
+                return {"status": 0, "groupID": command.groupID}
+
+            hook = self.on_add_group.get((node_id, endpoint_id))
+            return hook(add) if hook else add()
         if isinstance(command, RemoveGroup):
             eps = self.group_table.setdefault(node_id, {}).get(command.groupID)
             if not eps or endpoint_id not in eps:
@@ -289,10 +409,14 @@ class FakeMatterClient:
     def _set_acl_entry(
         self, node_id: int, entries: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        if hook := self.on_write.get((node_id, ACL_PATH)):
+            entries = hook(entries)
         results = []
         normalized = []
-        for entry in entries:
+        for position, entry in enumerate(entries):
             status = self._acl_status(entry)
+            if position >= self.max_acl_entries:
+                status = RESOURCE_EXHAUSTED
             results.append({"Status": status})
             if status == 0:
                 normalized.append(entry)

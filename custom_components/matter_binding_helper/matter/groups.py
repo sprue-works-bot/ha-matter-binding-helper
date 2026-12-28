@@ -34,8 +34,9 @@ from .group_keys import (
     provision_group_key,
     remove_group_key,
 )
-from .group_store import get_group_store
-from .models import GroupEntry, GroupOperationResult
+from .group_store import GroupRecord, GroupStore, get_group_store
+from .models import BindingEntry, GroupEntry, GroupOperationResult
+from .utils import format_cluster
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,14 +58,14 @@ def _client_unavailable() -> GroupOperationResult:
     )
 
 
-# Matter limits group names to 16 characters; a longer name makes a device reject
+# Matter limits group names to 16 bytes of UTF-8; a longer name makes a device reject
 # AddGroup with CONSTRAINT_ERROR (0x87). The full name is kept in our registry.
-MAX_GROUP_NAME_LEN = 16
+MAX_GROUP_NAME_BYTES = 16
 
 
 def device_group_name(name: str) -> str:
-    """Clamp a group name to the Matter 16-char limit for on-device storage."""
-    return name[:MAX_GROUP_NAME_LEN]
+    """Clamp a group name to the Matter limit, without cutting a character in half."""
+    return name.encode()[:MAX_GROUP_NAME_BYTES].decode(errors="ignore")
 
 
 def _add_group_command(group_id: int, name: str) -> Any:
@@ -97,21 +98,21 @@ def _response_status(response: Any) -> int | None:
         return None
 
 
-def _group_binding_sources(client: Any, group_id: int) -> set[int]:
-    """Nodes whose cached Binding table has a groupcast binding to ``group_id``.
+def _group_bindings(client: Any, group_id: int) -> list[BindingEntry]:
+    """Every binding to ``group_id`` in the matter-server node cache.
 
-    Such a node holds the group key to *send* groupcast even when it isn't a
-    member, so its key must survive a member removal. Uses the matter-server node
-    cache only (no device round-trips); unknown means "not a source".
+    No device is asked: changes to bindings wait for the cache to show them. A
+    device whose bindings aren't there counts as one without any, since some list
+    the Binding cluster but can't serve it.
     """
     # Imported lazily: bindings imports this module.
     from .bindings import _get_bindings_from_node_cache
 
-    sources: set[int] = set()
+    found: list[BindingEntry] = []
     try:
         nodes = list(client.get_nodes())
     except Exception:  # noqa: BLE001 - cache is best effort
-        return sources
+        return found
     for node in nodes:
         node_id = getattr(node, "node_id", None)
         endpoints = getattr(node, "endpoints", None)
@@ -119,10 +120,44 @@ def _group_binding_sources(client: Any, group_id: int) -> set[int]:
             continue
         for endpoint_id in endpoints:
             bindings = _get_bindings_from_node_cache(client, node_id, endpoint_id)
-            if any(b.target_group_id == group_id for b in bindings or []):
-                sources.add(node_id)
-                break
-    return sources
+            found += [b for b in bindings or [] if b.target_group_id == group_id]
+    return found
+
+
+async def _grant_bound_clusters(
+    hass: HomeAssistant, client: Any, group_id: int, node_id: int, endpoint_id: int
+) -> str | None:
+    """Let a new member obey the bindings its group already has.
+
+    A groupcast binding grants access to the members the group has when it is
+    created, so a later member needs the same grants. Returns a warning if the
+    member may not obey the group yet, else None.
+    """
+    problems = []
+    # "Any cluster" (None) first: it covers the specific clusters.
+    clusters = {b.cluster_id for b in _group_bindings(client, group_id)}
+    for cluster_id in sorted(clusters, key=lambda c: (c is not None, c or 0)):
+        result = await provision_group_acl(
+            hass, node_id, group_id, cluster_id, endpoint_id
+        )
+        if not result.success:
+            problems.append(
+                f"no access for {format_cluster(cluster_id)}: {result.message}"
+            )
+    if not problems:
+        return None
+    message = (
+        "Added to the group, but it may not respond to the group's switches yet "
+        f"({'; '.join(problems)}). Use Repair on the Groups tab to finish."
+    )
+    _LOGGER.warning(
+        "add_to_group: node %s ep %s, group %s: %s",
+        node_id,
+        endpoint_id,
+        group_id,
+        message,
+    )
+    return message
 
 
 async def _release_group_key(
@@ -132,7 +167,21 @@ async def _release_group_key(
     result = await remove_group_key(hass, node_id, group_id, key_set_id)
     if not result.success:
         _LOGGER.warning(
-            "Could not clean up group %s key material on node %s: %s",
+            "Could not release group %s key material on node %s: %s",
+            group_id,
+            node_id,
+            result.message,
+        )
+
+
+async def _revoke_group_access(
+    hass: HomeAssistant, node_id: int, group_id: int, endpoint_id: int | None = None
+) -> None:
+    """Best-effort removal of a group's access from a node, or one endpoint."""
+    result = await remove_group_acl(hass, node_id, group_id, endpoint_id)
+    if not result.success:
+        _LOGGER.warning(
+            "Could not revoke group %s's access on node %s: %s",
             group_id,
             node_id,
             result.message,
@@ -236,11 +285,16 @@ async def delete_group(hass: HomeAssistant, group_id: int) -> GroupOperationResu
                     err,
                 )
 
+        # The members no longer need the group's access, and devices only have
+        # room for a few entries.
+        for node_id in sorted({m["node_id"] for m in record.members}):
+            await _revoke_group_access(hass, node_id, group_id)
+
         # Drop the group's GroupKeyMap entries and key set from every node that
         # held them (members and groupcast-binding sources); otherwise each
         # deleted group leaks a key-set slot until the device runs out.
         key_nodes = {m["node_id"] for m in record.members}
-        key_nodes |= _group_binding_sources(client, group_id)
+        key_nodes |= {b.node_id for b in _group_bindings(client, group_id)}
         for node_id in sorted(key_nodes):
             await _release_group_key(hass, node_id, group_id, record.key_set_id)
 
@@ -254,7 +308,9 @@ async def add_to_group(
     """Add an endpoint to a group.
 
     Provisions the group key on the node (prerequisite), then issues
-    ``Groups.AddGroup`` and records membership.
+    ``Groups.AddGroup``, records membership and grants the group access for the
+    bindings it already has. A failed grant is returned as a warning: the
+    endpoint is a member by then.
     """
     if is_demo_mode(hass):
         if not add_demo_group_member(group_id, node_id, endpoint_id):
@@ -282,12 +338,39 @@ async def add_to_group(
     if not client:
         return _client_unavailable()
 
+    result = await add_member(hass, client, store, record, node_id, endpoint_id)
+    if result.success:
+        result.warning = (
+            await _grant_bound_clusters(hass, client, group_id, node_id, endpoint_id)
+            or result.warning
+        )
+    return result
+
+
+async def add_member(
+    hass: HomeAssistant,
+    client: Any,
+    store: GroupStore,
+    record: GroupRecord,
+    node_id: int,
+    endpoint_id: int,
+    *,
+    needs_confirmed_key: bool = False,
+) -> GroupOperationResult:
+    """Make an endpoint a member, without any access for the group."""
+    group_id = record.group_id
     # 1. Provision the group key on this node (AddGroup is rejected without it).
     key_result = await provision_group_key(
         hass, node_id, group_id, record.key_set_id, record.epoch_key
     )
     if not key_result.success:
         return key_result
+    if needs_confirmed_key and key_result.warning:
+        return GroupOperationResult(
+            success=False,
+            message=key_result.warning,
+            error_code=GROUP_DEVICE_ERROR_CODE,
+        )
 
     # 2. Add the endpoint to the group via the Groups cluster.
     try:
@@ -305,10 +388,14 @@ async def add_to_group(
         )
 
     status = _response_status(response)
-    if status not in (0, None):
+    if status != 0:
         return GroupOperationResult(
             success=False,
-            message=f"Device rejected AddGroup (status {status})",
+            message=(
+                f"Node {node_id} didn't confirm that it joined"
+                if status is None
+                else f"Device rejected AddGroup (status {status})"
+            ),
             error_code=GROUP_DEVICE_ERROR_CODE,
         )
 
@@ -317,6 +404,7 @@ async def add_to_group(
     return GroupOperationResult(
         success=True,
         message=f"Added node {node_id} endpoint {endpoint_id} to group {group_id}",
+        warning=key_result.warning,
     )
 
 
@@ -375,12 +463,18 @@ async def remove_from_group(
         )
 
     updated = await store.async_remove_member(group_id, node_id, endpoint_id)
+    still_member = any(m["node_id"] == node_id for m in updated.members)
+
+    # Revoke the group's access, except for other endpoints that are members.
+    await _revoke_group_access(
+        hass, node_id, group_id, endpoint_id if still_member else None
+    )
 
     # Release the node's key material for this group unless it still needs it:
     # another of its endpoints is still a member, or it sends groupcast to the
     # group via a binding.
-    still_member = any(m["node_id"] == node_id for m in updated.members)
-    if not still_member and node_id not in _group_binding_sources(client, group_id):
+    sources = {b.node_id for b in _group_bindings(client, group_id)}
+    if not still_member and node_id not in sources:
         await _release_group_key(hass, node_id, group_id, record.key_set_id)
 
     return GroupOperationResult(
@@ -477,13 +571,13 @@ async def provision_group_for_binding(
 async def teardown_group_for_binding(
     hass: HomeAssistant,
     group_id: int,
-    cluster_id: int | None,
 ) -> GroupOperationResult:
-    """Remove the per-member group-auth ACL for a deleted groupcast binding.
+    """Revoke the group's access on its members once no binding needs it.
 
-    Conservative: removes only the cluster ACL this binding added. Group key
-    material and Groups.AddGroup membership are left intact (removed only when the
-    group itself is deleted), so other bindings to the same group keep working.
+    Called after deleting a groupcast binding. The access entries belong to the
+    group, not to one switch, so they stay while any switch is bound to it. Group
+    key material and Groups.AddGroup membership are left intact (removed only when
+    the group itself is deleted).
     """
     if is_demo_mode(hass):
         return GroupOperationResult(success=True, message="Demo mode: teardown")
@@ -496,20 +590,18 @@ async def teardown_group_for_binding(
             success=True, message=f"Group {group_id} not found; nothing to tear down"
         )
 
-    for member in record.members:
-        result = await remove_group_acl(
-            hass,
-            member["node_id"],
-            group_id,
-            cluster_id,
-            wildcard_cluster_only=cluster_id is None,
+    client = get_client(hass)
+    if not client:
+        return _client_unavailable()
+
+    if _group_bindings(client, group_id):
+        return GroupOperationResult(
+            success=True,
+            message=f"Kept access for group {group_id}: another binding needs it",
         )
-        if not result.success:
-            _LOGGER.warning(
-                "teardown_group_for_binding: ACL removal failed on node %s: %s",
-                member["node_id"],
-                result.message,
-            )
+
+    for node_id in sorted({m["node_id"] for m in record.members}):
+        await _revoke_group_access(hass, node_id, group_id)
 
     return GroupOperationResult(
         success=True, message=f"Tore down groupcast binding to group {group_id}"

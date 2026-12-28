@@ -15,6 +15,7 @@ import { getNodeDisplayNameById } from "../../node-name-logic";
  * Displays Matter groups and their members.
  *
  * @fires group-click - When a group is clicked
+ * @fires bind-room-click - When a switch is to be bound to a room's lights
  */
 @customElement("matter-groups-tab")
 export class GroupsTab extends LitElement {
@@ -35,6 +36,8 @@ export class GroupsTab extends LitElement {
 
       .header-actions {
         display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
         gap: 8px;
       }
 
@@ -147,10 +150,18 @@ export class GroupsTab extends LitElement {
             </button>
             <button
               type="button"
-              class="btn btn-primary"
+              class="btn btn-secondary"
               @click=${this._handleCreateClick}
             >
               Create Group
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary"
+              title="Bind a switch to the lights in its room, in one step"
+              @click=${this._handleBindRoomClick}
+            >
+              Bind a room
             </button>
           </span>
         </div>
@@ -228,6 +239,13 @@ export class GroupsTab extends LitElement {
 
   private _handleCreateClick() {
     this.dispatchEvent(new CustomEvent("create-group-click", {
+      bubbles: true,
+      composed: true,
+    }));
+  }
+
+  private _handleBindRoomClick() {
+    this.dispatchEvent(new CustomEvent("bind-room-click", {
       bubbles: true,
       composed: true,
     }));

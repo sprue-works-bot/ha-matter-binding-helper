@@ -36,12 +36,29 @@ def is_demo_mode(hass: HomeAssistant) -> bool:
     return DEFAULT_DEMO_MODE
 
 
+# Offline demo devices that have been woken up (see wake_demo_node)
+_demo_awake: set[int] = set()
+
+
+def wake_demo_node(node_id: int) -> None:
+    """Bring an offline demo device back, so that a retry can be seen to work."""
+    _demo_awake.add(node_id)
+
+
 def get_demo_nodes() -> list[dict[str, Any]]:
     """Return demo Matter nodes for UI development."""
+    nodes = _demo_nodes()
+    for node in nodes:
+        node["available"] = node["available"] or node["node_id"] in _demo_awake
+    return nodes
+
+
+def _demo_nodes() -> list[dict[str, Any]]:
     return [
         {
             "node_id": 1,
             "name": "Demo Light",
+            "area_name": "Living Room",
             "available": True,
             "device_info": {
                 "vendor_name": "Demo Vendor",
@@ -67,6 +84,7 @@ def get_demo_nodes() -> list[dict[str, Any]]:
         {
             "node_id": 2,
             "name": "Demo Switch",
+            "area_name": "Living Room",
             "available": True,
             "device_info": {
                 "vendor_name": "Demo Vendor",
@@ -92,6 +110,7 @@ def get_demo_nodes() -> list[dict[str, Any]]:
         {
             "node_id": 3,
             "name": "Demo Dimmer",
+            "area_name": "Living Room",
             "available": True,
             "device_info": {
                 "vendor_name": "Demo Vendor",
@@ -128,6 +147,7 @@ def get_demo_nodes() -> list[dict[str, Any]]:
         {
             "node_id": 4,
             "name": "Demo Sensor",
+            "area_name": "Hallway",
             "available": False,  # Unavailable for demo
             "device_info": {
                 "vendor_name": "Demo Sensors Inc",
@@ -145,6 +165,30 @@ def get_demo_nodes() -> list[dict[str, Any]]:
                     "has_binding_cluster": False,
                     # Temperature Sensor is a SERVER for Temperature Measurement
                     "server_clusters": [0x0402],  # Temperature Measurement
+                    "client_clusters": [],
+                },
+            ],
+        },
+        {
+            "node_id": 5,
+            "name": "Demo Lamp",
+            "area_name": "Living Room",
+            "available": False,  # A light that can't join a group at first
+            "device_info": {
+                "vendor_name": "Demo Vendor",
+                "vendor_id": 1234,
+                "product_name": "Demo Lamp",
+                "product_id": 5,
+                "node_label": None,
+                "hardware_version": "1.0",
+                "software_version": "1.0.0",
+            },
+            "endpoints": [
+                {
+                    "endpoint_id": 1,
+                    "device_types": [{"id": 257, "revision": 2}],  # Dimmable Light
+                    "has_binding_cluster": False,
+                    "server_clusters": [CLUSTER_ON_OFF, CLUSTER_LEVEL_CONTROL],
                     "client_clusters": [],
                 },
             ],
@@ -434,3 +478,5 @@ def reset_demo_data() -> None:
     _demo_acl_entries = {}
 
     _demo_groups = _default_demo_groups()
+
+    _demo_awake.clear()

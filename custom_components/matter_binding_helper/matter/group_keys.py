@@ -34,7 +34,12 @@ from .demo import is_demo_mode
 from .group_store import get_group_store
 from .locks import attribute_lock, serialized
 from .models import GroupOperationResult
-from .wire import struct_field, unwrap_attr_list, write_fabric_scoped_list
+from .wire import (
+    read_own_entries,
+    struct_field,
+    unwrap_attr_list,
+    write_fabric_scoped_list,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -216,16 +221,28 @@ def _build_remove_group_command(group_id: int) -> Any:
     return clusters.Groups.Commands.RemoveGroup(groupID=group_id)
 
 
-async def _read_group_key_map(client: Any, node_id: int) -> list[dict[str, int]]:
-    """Read and normalize the node's GroupKeyMap (accessing fabric only)."""
+async def read_group_key_map(client: Any, node_id: int) -> list[dict[str, int]]:
+    """Read and normalize the node's GroupKeyMap (accessing fabric only).
+
+    Raises DeviceReadError if that fails. An empty list instead would drop every
+    mapping when the map is written again.
+    """
     return parse_group_key_map(
-        unwrap_attr_list(
-            await client.read_attribute(
-                node_id=node_id, attribute_path=GROUP_KEY_MAP_PATH
-            ),
-            GROUP_KEY_MAP_PATH,
-        )
+        await read_own_entries(client, node_id, GROUP_KEY_MAP_PATH)
     )
+
+
+async def read_group_table(client: Any, node_id: int) -> set[tuple[int, int]]:
+    """The node's group memberships as (group_id, endpoint_id) pairs.
+
+    Raises DeviceReadError if the device's GroupTable can't be read.
+    """
+    return {
+        (int(group_id), int(endpoint_id))
+        for entry in await read_own_entries(client, node_id, GROUP_TABLE_PATH)
+        if (group_id := struct_field(entry, "groupId", 1)) is not None
+        for endpoint_id in struct_field(entry, "endpoints", 2) or []
+    }
 
 
 async def _read_key_set_indices(client: Any, node_id: int) -> list[int] | None:
@@ -256,12 +273,16 @@ async def _write_group_key_map(
     expected = {(e["groupId"], e["groupKeySetID"]) for e in entries}
 
     def _matches(readback: list[Any]) -> bool:
-        return {
-            (e["groupId"], e["groupKeySetID"]) for e in parse_group_key_map(readback)
-        } == expected
+        return {(e["groupId"], e["groupKeySetID"]) for e in readback} == expected
 
     ok, _ = await write_fabric_scoped_list(
-        client, node_id, GROUP_KEY_MAP_PATH, entries, GROUP_KEY_MAP_TAGS, _matches
+        client,
+        node_id,
+        GROUP_KEY_MAP_PATH,
+        entries,
+        GROUP_KEY_MAP_TAGS,
+        _matches,
+        read_entries=lambda: read_group_key_map(client, node_id),
     )
     return ok
 
@@ -320,7 +341,7 @@ async def remove_group_key(
         )
 
     try:
-        current = await _read_group_key_map(client, node_id)
+        current = await read_group_key_map(client, node_id)
         remaining = [e for e in current if e["groupId"] != group_id]
         candidates = {e["groupKeySetID"] for e in current if e["groupId"] == group_id}
         if key_set_id is not None:
@@ -412,7 +433,7 @@ async def cleanup_stale_group_keys(
     try:
         owned = GROUP_KEY_SET_OWNED_RANGE
 
-        current = await _read_group_key_map(client, node_id)
+        current = await read_group_key_map(client, node_id)
         remaining = current
         if live_groups is not None:
             remaining = [
@@ -599,12 +620,7 @@ async def provision_group_key(
         # Locked here, not around the whole function: step 1 may run
         # cleanup_stale_group_keys, which takes the same lock.
         async with attribute_lock(node_id, GROUP_KEY_MAP_PATH):
-            existing = unwrap_attr_list(
-                await client.read_attribute(
-                    node_id=node_id, attribute_path=GROUP_KEY_MAP_PATH
-                ),
-                GROUP_KEY_MAP_PATH,
-            )
+            existing = await read_group_key_map(client, node_id)
             entries = merge_group_key_map(existing, group_id, key_set_id)
             ok, last_readback = await write_fabric_scoped_list(
                 client,
@@ -613,6 +629,7 @@ async def provision_group_key(
                 entries,
                 GROUP_KEY_MAP_TAGS,
                 lambda rb: _group_key_map_has(rb, group_id, key_set_id),
+                read_entries=lambda: read_group_key_map(client, node_id),
             )
         if ok:
             return GroupOperationResult(
@@ -639,6 +656,7 @@ async def provision_group_key(
                 f"Provisioned group key for group {group_id} on node {node_id} "
                 "(write not confirmed via readback)"
             ),
+            warning=f"Node {node_id} didn't confirm the group's key",
         )
     except Exception as err:
         _LOGGER.exception(

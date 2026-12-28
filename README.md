@@ -52,6 +52,20 @@ Matter bindings allow devices to communicate directly with each other without go
 
 After configuration, a new "Matter Bindings" panel will appear in your Home Assistant sidebar.
 
+### Bind a Switch to a Room
+
+**Bind a room** on the **Groups** tab makes a switch control all the Matter lights in its room in one step:
+
+1. Pick a switch. The panel lists the Matter lights in the same Home Assistant area, already checked. The switch's own lights aren't listed, and lights that are part of another switch start unchecked.
+2. Uncheck any light you don't want, and read **What will change**. It names the bindings that will be removed because the group replaces them, and the ones that will stay. It also warns you about a light that would hear the switch twice.
+3. Confirm. The panel puts the lights in a group, binds the switch to it, removes the old bindings and shows a result for each device.
+
+If a light is offline or refuses, the others are still bound. The light keeps its old binding, and you can retry it alone. If the switch itself can't be changed, the panel says what it still controls.
+
+Run it again later to add new lights: they join the group that the switch is already bound to.
+
+If a light is in a bound group but doesn't obey the switch, press **Repair** on the **Groups** tab. It gives the group's lights the keys and the access they need.
+
 ### Group Entities
 
 Every Matter group created in the panel is also exposed as a Home Assistant entity, so you can use it in scenes, scripts and automations:
@@ -176,6 +190,7 @@ The integration exposes several WebSocket commands:
 | `matter_binding_helper/create_binding` | Create a new binding |
 | `matter_binding_helper/delete_binding` | Delete an existing binding |
 | `matter_binding_helper/list_groups` | List Matter groups |
+| `matter_binding_helper/bind_lights` | Put lights in a group, bind a switch to it and remove the bindings it replaces |
 
 ## Contributing
 

@@ -3,11 +3,12 @@
 These tests verify that the virtual Matter devices are discoverable
 through the Matter Binding Helper WebSocket API.
 
-In demo mode, nodes 1-4 are provided:
+In demo mode, nodes 1-5 are provided:
 - Node 1: Demo Light (On/Off Light)
 - Node 2: Demo Switch (On/Off Light Switch)
 - Node 3: Demo Dimmer (Dimmable Light + Dimmer Switch)
 - Node 4: Demo Sensor (unavailable)
+- Node 5: Demo Lamp (Dimmable Light, unavailable until it was tried once)
 """
 
 import pytest

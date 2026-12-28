@@ -127,3 +127,56 @@ async def test_create_groupcast_binding(ws_client):
         cluster_id=CLUSTER_ON_OFF,
         target_group_id=204,
     )
+
+
+@pytest.mark.asyncio
+async def test_bind_lights_in_one_step_and_retry(ws_client):
+    """A switch is bound to a new group of lights; the offline one is retried."""
+    dimmer = {"source_node_id": 3, "source_endpoint_id": 2}
+    result = await ws_client.call(
+        "matter_binding_helper/bind_lights",
+        **dimmer,
+        group_name="Whole Room",
+        lights=[{"node_id": 1, "endpoint_id": 1}, {"node_id": 5, "endpoint_id": 1}],
+        replace=[],
+    )
+    assert [(li["node_id"], li["success"]) for li in result["lights"]] == [
+        (1, True),
+        (5, False),
+    ]
+    assert result["switch"]["success"]
+    group_id = result["group_id"]
+
+    retried = await ws_client.call(
+        "matter_binding_helper/bind_lights",
+        **dimmer,
+        group_id=group_id,
+        lights=[{"node_id": 5, "endpoint_id": 1}],
+        replace=[],
+    )
+    assert retried["success"]
+
+    groups = await ws_client.call("matter_binding_helper/list_groups")
+    group = next(g for g in groups["groups"] if g["group_id"] == group_id)
+    assert (group["name"], [m["node_id"] for m in group["members"]]) == (
+        "Whole Room",
+        [1, 5],
+    )
+    bindings = await ws_client.call(
+        "matter_binding_helper/list_bindings", node_id=3, endpoint_id=2
+    )
+    assert [b["target_group_id"] for b in bindings["bindings"]].count(group_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_bind_lights_refuses_an_unknown_group(ws_client):
+    """A request that can't work is an error, not a result."""
+    with pytest.raises(HAWebSocketError):
+        await ws_client.call(
+            "matter_binding_helper/bind_lights",
+            source_node_id=3,
+            source_endpoint_id=2,
+            group_id=999,
+            lights=[{"node_id": 1, "endpoint_id": 1}],
+            replace=[],
+        )

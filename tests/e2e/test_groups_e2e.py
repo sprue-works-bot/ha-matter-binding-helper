@@ -157,11 +157,124 @@ async def test_groupcast_binding_provisions_real_devices(ws_client, device_nodes
         target_group_id=group_id,
     )
     assert deleted.get("success"), f"delete_binding failed: {deleted}"
-    acl_after = await ws_client.call("matter_binding_helper/list_acl", node_id=light)
-    assert not any(
-        e.get("auth_mode") == AUTH_MODE_GROUP and group_id in (e.get("subjects") or [])
-        for e in acl_after.get("entries", [])
-    ), "group-auth ACL should be removed after binding deletion"
+    for _ in range(12):  # the removal is confirmed on the device; the cache can lag
+        acl_after = await ws_client.call(
+            "matter_binding_helper/list_acl", node_id=light
+        )
+        has_access = any(
+            e.get("auth_mode") == AUTH_MODE_GROUP
+            and group_id in (e.get("subjects") or [])
+            for e in acl_after.get("entries", [])
+        )
+        if not has_access:
+            break
+        await asyncio.sleep(3)
+    assert not has_access, "group-auth ACL should be removed after binding deletion"
+
+
+@pytest.mark.asyncio
+async def test_bind_lights_moves_a_switch_to_a_group(ws_client, device_nodes):
+    """One command replaces a one-to-one binding with a group.
+
+    bind_lights checks every step on the devices, so its result already says that
+    they took the changes. The rest is read separately. Cleans up after itself, so
+    that the devices have room for the groups of other tests.
+    """
+    light = device_nodes["light"]
+    switch = device_nodes["switch"]
+
+    async def _bindings() -> list[tuple[Any, Any, Any]]:
+        answer = await ws_client.call(
+            "matter_binding_helper/list_bindings", node_id=switch, endpoint_id=1
+        )
+        return [
+            (b["target_node_id"], b["target_group_id"], b["cluster_id"])
+            for b in answer["bindings"]
+        ]
+
+    async def _wait_own_access(is_expected: bool) -> list[dict[str, Any]]:
+        """The switch's own entries on the light; the cached list can lag."""
+        for _ in range(12):
+            acl = await ws_client.call("matter_binding_helper/list_acl", node_id=light)
+            own = [
+                e
+                for e in acl["entries"]
+                if e["auth_mode"] != AUTH_MODE_GROUP and switch in (e["subjects"] or [])
+            ]
+            if bool(own) == is_expected:
+                break
+            await asyncio.sleep(3)
+        return own
+
+    # 1. The switch controls the light one-to-one, with access of its own.
+    binding = await ws_client.call(
+        "matter_binding_helper/create_binding",
+        source_node_id=switch,
+        source_endpoint_id=1,
+        cluster_id=CLUSTER_ON_OFF,
+        target_node_id=light,
+        target_endpoint_id=1,
+    )
+    assert binding.get("success"), f"one-to-one binding failed: {binding}"
+    assert await _wait_own_access(True), f"the switch got no access: {binding}"
+
+    # 2. Move it to a new group.
+    result = await ws_client.call(
+        "matter_binding_helper/bind_lights",
+        source_node_id=switch,
+        source_endpoint_id=1,
+        lights=[{"node_id": light, "endpoint_id": 1}],
+        group_name="E2E Room",
+        replace=[
+            {
+                "target_node_id": light,
+                "target_endpoint_id": 1,
+                "target_group_id": None,
+                "cluster_id": CLUSTER_ON_OFF,
+            }
+        ],
+    )
+    assert result["success"], f"bind_lights failed: {result}"
+    assert [b["target_node_id"] for b in result["removed"]] == [light]
+    assert result["bindings_left"] == 1, result
+
+    # 3. The switch has the binding to the group and nothing else.
+    group_id = result["group_id"]
+    assert await _bindings() == [(None, group_id, None)]
+
+    # 4. The light gives access to the group, and no longer to the switch itself.
+    entries = await _wait_group_auth_acl(ws_client, light, group_id)
+    assert any(
+        e["auth_mode"] == AUTH_MODE_GROUP and group_id in (e["subjects"] or [])
+        for e in entries
+    ), f"no group-auth ACL for group {group_id} on light: {entries}"
+    own_access = await _wait_own_access(False)
+    assert not own_access, f"the switch still has access of its own: {own_access}"
+
+    # 5. Trying the switch alone again needs a light that is known to obey: its key
+    # mapping, membership and access entry are all read from the device.
+    retry = await ws_client.call(
+        "matter_binding_helper/bind_lights",
+        source_node_id=switch,
+        source_endpoint_id=1,
+        lights=[],
+        group_id=group_id,
+    )
+    assert retry["success"], f"retrying the switch failed: {retry}"
+    assert await _bindings() == [(None, group_id, None)]
+
+    # 6. Clean up.
+    deleted = await ws_client.call(
+        "matter_binding_helper/delete_binding",
+        source_node_id=switch,
+        source_endpoint_id=1,
+        target_group_id=group_id,
+    )
+    assert deleted.get("success"), f"delete_binding failed: {deleted}"
+    deleted = await ws_client.call(
+        "matter_binding_helper/delete_group", group_id=group_id
+    )
+    assert deleted.get("success"), f"delete_group failed: {deleted}"
 
 
 @pytest.mark.asyncio

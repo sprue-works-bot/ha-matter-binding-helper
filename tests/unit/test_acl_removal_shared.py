@@ -58,7 +58,7 @@ async def _remove(current, **kwargs):
     write = AsyncMock(side_effect=_store)
     get = AsyncMock(side_effect=lambda *_args, **_kwargs: list(device_acl))
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(acl, "get_acl", get)
+        mp.setattr(acl, "read_acl_from_device", get)
         mp.setattr(acl, "write_acl", write)
         result = await remove_acl_entry(MagicMock(), TARGET, SOURCE, **kwargs)
     assert result.success, result.message

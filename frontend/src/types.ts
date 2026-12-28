@@ -113,10 +113,13 @@ export interface MatterGroup {
   clusters?: number[];
 }
 
-export interface GroupMember {
+/** The address of an endpoint. */
+export interface EndpointRef {
   node_id: number;
   endpoint_id: number;
 }
+
+export type GroupMember = EndpointRef;
 
 export interface ListNodesResponse {
   nodes: MatterNode[];
@@ -132,6 +135,8 @@ export interface ListGroupsResponse {
 
 export interface SuccessResponse {
   success: boolean;
+  /** Set when a follow-up step failed although the operation succeeded. */
+  warning?: string | null;
 }
 
 // Error types for Matter operations
@@ -219,9 +224,49 @@ export type GroupProgressStatus = "provisioning" | "success" | "failed";
 export interface GroupProgressEvent {
   group_id: number;
   source_node_id: number;
-  cluster_id: number;
+  cluster_id: number | null;
+  /** The button and the light, when a switch is bound to a room's lights. */
+  source_endpoint_id?: number;
+  node_id?: number;
+  endpoint_id?: number;
   status: GroupProgressStatus;
   message: string;
+}
+
+// Binding a switch to a room's lights
+/** Names one of a switch's bindings by what it points at. */
+export type BindingTarget = Pick<
+  Binding,
+  "target_node_id" | "target_endpoint_id" | "target_group_id" | "cluster_id"
+>;
+
+export interface BindLightsRequest {
+  source_node_id: number;
+  source_endpoint_id: number;
+  /** May be empty with a group_id, to retry only the switch. */
+  lights: EndpointRef[];
+  /** An existing group. Otherwise group_name creates one. */
+  group_id?: number;
+  group_name?: string;
+  /** Bindings to remove, as the user saw them. */
+  replace: BindingTarget[];
+}
+
+export interface BindLightsLightResult extends EndpointRef {
+  success: boolean;
+  message: string;
+}
+
+export interface BindLightsResult {
+  success: boolean;
+  /** Null if a new group was dropped again because nothing joined it. */
+  group_id: number | null;
+  lights: BindLightsLightResult[];
+  switch: { success: boolean; message: string };
+  removed: Binding[];
+  kept: Binding[];
+  /** How many bindings the switch has now; null if it couldn't be read. */
+  bindings_left: number | null;
 }
 
 // Event name constant

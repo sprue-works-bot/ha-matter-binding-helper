@@ -18,6 +18,7 @@ from .automation_generator import (
 )
 from .const import (
     WS_TYPE_ADD_TO_GROUP,
+    WS_TYPE_BIND_LIGHTS,
     WS_TYPE_CLEANUP_GROUP_KEYS,
     WS_TYPE_CLEAR_SCHEDULE,
     WS_TYPE_CREATE_AUTOMATION,
@@ -82,6 +83,7 @@ async def async_setup(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_delete_group)
     websocket_api.async_register_command(hass, ws_add_to_group)
     websocket_api.async_register_command(hass, ws_remove_from_group)
+    websocket_api.async_register_command(hass, ws_bind_lights)
     # Thermostat schedule commands
     websocket_api.async_register_command(hass, ws_get_schedule)
     websocket_api.async_register_command(hass, ws_set_schedule)
@@ -1259,6 +1261,62 @@ async def ws_repair_group_bindings(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): WS_TYPE_BIND_LIGHTS,
+        vol.Required("source_node_id"): NODE_ID,
+        vol.Required("source_endpoint_id"): ENDPOINT_ID,
+        # Empty only with group_id, to retry the switch alone
+        vol.Required("lights"): [
+            {
+                vol.Required("node_id"): NODE_ID,
+                vol.Required("endpoint_id"): ENDPOINT_ID,
+            }
+        ],
+        # An existing group, or the name for a new one
+        vol.Exclusive("group_id", "group"): GROUP_ID,
+        vol.Exclusive("group_name", "group"): str,
+        # The switch's bindings to remove, exactly as the user saw them
+        vol.Optional("replace", default=[]): [
+            {
+                vol.Required("target_node_id"): vol.Any(None, NODE_ID),
+                vol.Required("target_endpoint_id"): vol.Any(None, ENDPOINT_ID),
+                vol.Required("target_group_id"): vol.Any(None, GROUP_ID),
+                vol.Required("cluster_id"): vol.Any(None, CLUSTER_ID),
+            }
+        ],
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_bind_lights(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Bind a switch to several lights through one group, in one step.
+
+    Lights that fail and a switch that doesn't take the change are part of the
+    result, each with a message, so they can be retried on their own. An error is
+    sent only for a request that can't work, and then nothing was changed.
+    """
+    _LOGGER.info("ws_bind_lights called with: %s", msg)
+    try:
+        result = await matter_client.bind_lights(
+            hass,
+            source_node_id=msg["source_node_id"],
+            source_endpoint_id=msg["source_endpoint_id"],
+            lights=msg["lights"],
+            group_id=msg.get("group_id"),
+            group_name=msg.get("group_name"),
+            replace=msg.get("replace", []),
+        )
+    except matter_client.RoomBindingError as err:
+        connection.send_error(msg["id"], err.code, str(err))
+        return
+    connection.send_result(msg["id"], result.to_dict())
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): WS_TYPE_CLEANUP_GROUP_KEYS,
         vol.Optional("node_id"): NODE_ID,
     }
@@ -1440,7 +1498,7 @@ async def ws_add_to_group(
         hass, msg["group_id"], msg["node_id"], msg["endpoint_id"]
     )
     if result.success:
-        connection.send_result(msg["id"], {"success": True})
+        connection.send_result(msg["id"], {"success": True, "warning": result.warning})
     else:
         connection.send_error(
             msg["id"], result.error_code or "add_failed", result.message

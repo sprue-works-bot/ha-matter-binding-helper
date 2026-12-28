@@ -64,7 +64,13 @@ def _acl_seed(backend, *extra_subjects_clusters):
     if backend == "matterjs":
         admin = {"1": ADMIN, "2": CASE, "3": [112233], "4": None, "254": 1}
         rest = [
-            {"1": OPERATE, "2": CASE, "3": [s], "4": [{"0": c, "1": EP}], "254": 1}
+            {
+                "1": OPERATE,
+                "2": CASE,
+                "3": [s],
+                "4": [{"0": c, "1": EP, "2": None}],
+                "254": 1,
+            }
             for s, c in extra_subjects_clusters
         ]
     else:
@@ -80,7 +86,7 @@ def _acl_seed(backend, *extra_subjects_clusters):
                 "privilege": OPERATE,
                 "authMode": CASE,
                 "subjects": [s],
-                "targets": [{"cluster": c, "endpoint": EP}],
+                "targets": [{"cluster": c, "endpoint": EP, "deviceType": None}],
                 "fabricIndex": 1,
             }
             for s, c in extra_subjects_clusters
@@ -282,13 +288,13 @@ async def test_acl_read_back_runs_inside_the_held_lock(operation):
     fake.acl[TARGET] = _acl_seed("matterjs", (SOURCE, ON_OFF))
     lock = attribute_lock(TARGET, acl.ACL_PATH)
     held_during_reads = []
-    real_get_acl = acl.get_acl
+    real_read_acl = acl.read_acl_from_device
 
-    async def spy_get_acl(hass, node_id):
+    async def spy_read_acl(hass, node_id):
         held_during_reads.append(lock.locked())
-        return await real_get_acl(hass, node_id)
+        return await real_read_acl(hass, node_id)
 
-    acl.get_acl = spy_get_acl
+    acl.read_acl_from_device = spy_read_acl
     try:
         if operation == "remove":
             call = remove_acl_entry(_hass(fake), TARGET, SOURCE, EP, ON_OFF)
@@ -296,7 +302,7 @@ async def test_acl_read_back_runs_inside_the_held_lock(operation):
             call = provision_group_acl(_hass(fake), TARGET, GROUP, ON_OFF, EP)
         result = await asyncio.wait_for(call, timeout=5)  # deadlock -> timeout
     finally:
-        acl.get_acl = real_get_acl
+        acl.read_acl_from_device = real_read_acl
 
     assert result.success, result.message
     assert len(held_during_reads) >= 2  # initial read + read-back

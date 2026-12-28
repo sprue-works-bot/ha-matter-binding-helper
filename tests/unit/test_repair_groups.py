@@ -28,7 +28,7 @@ async def test_repair_only_reprovisions_groupcast_bindings():
             target_node_id=2,
             target_endpoint_id=1,
         ),
-        # groupcast but wildcard cluster -> ignored (no cluster to provision)
+        # groupcast for any cluster -> should be re-provisioned too
         BindingEntry(node_id=4, endpoint_id=1, cluster_id=None, target_group_id=7),
     ]
 
@@ -41,16 +41,13 @@ async def test_repair_only_reprovisions_groupcast_bindings():
     ):
         results = await repair_group_bindings(hass, node_id=4, endpoint_id=1)
 
-    # Only the one valid groupcast binding is re-provisioned.
-    assert provision.await_count == 1
-    call = provision.await_args
-    assert call.kwargs["group_id"] == 5
-    assert call.kwargs["cluster_id"] == 6
-    assert call.kwargs["source_node_id"] == 4
+    # Both groupcast bindings are re-provisioned, the unicast one isn't.
+    calls = [c.kwargs for c in provision.await_args_list]
+    assert [(c["group_id"], c["cluster_id"]) for c in calls] == [(5, 6), (7, None)]
+    assert {c["source_node_id"] for c in calls} == {4}
 
-    assert len(results) == 1
-    assert results[0]["target_group_id"] == 5
-    assert results[0]["success"] is True
+    assert [r["target_group_id"] for r in results] == [5, 7]
+    assert all(r["success"] for r in results)
 
 
 @pytest.mark.asyncio

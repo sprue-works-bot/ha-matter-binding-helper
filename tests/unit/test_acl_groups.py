@@ -14,6 +14,7 @@ from custom_components.matter_binding_helper.const import (
 from custom_components.matter_binding_helper.matter.acl import (
     build_group_acl_entry,
     group_acl_entry_exists,
+    merge_acl_entries,
 )
 from custom_components.matter_binding_helper.matter.models import ACLEntry, ACLTarget
 
@@ -128,3 +129,33 @@ def test_removal_matches_case_entry():
     entry = _case_entry(5, CLUSTER_ON_OFF, 1)
     assert acl_entry_matches_removal(entry, 5, 1, CLUSTER_ON_OFF) is True
     assert acl_entry_matches_removal(entry, 5, 2, CLUSTER_ON_OFF) is False
+
+
+def _node_entry(node_id, *clusters, endpoint=1, privilege=ACL_PRIVILEGE_OPERATE):
+    return ACLEntry(
+        privilege=privilege,
+        auth_mode=ACL_AUTH_MODE_CASE,
+        subjects=[node_id],
+        targets=[ACLTarget(cluster=cluster, endpoint=endpoint) for cluster in clusters],
+        fabric_index=1,
+    )
+
+
+def test_merge_joins_entries_that_differ_only_in_targets():
+    entries = [_node_entry(4, 6), _node_entry(5, 6), _node_entry(4, 8)]
+    assert merge_acl_entries(entries) == [_node_entry(4, 6, 8), _node_entry(5, 6)]
+
+
+def test_merge_never_exceeds_the_targets_a_device_must_accept():
+    entries = [_node_entry(4, cluster) for cluster in (6, 8, 768, 3)]
+    assert merge_acl_entries(entries) == [_node_entry(4, 6, 8, 768), _node_entry(4, 3)]
+
+
+def test_merge_never_widens_access():
+    entries = [
+        _node_entry(4),  # the whole node
+        _node_entry(4, 6),
+        _node_entry(4, 8, privilege=1),
+        _group_entry(4, 8, 1),
+    ]
+    assert merge_acl_entries(entries) == entries

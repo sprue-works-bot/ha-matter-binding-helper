@@ -7,6 +7,7 @@ These tests drive the real group flows against the fake Matter client, which
 simulates a small key-set table.
 """
 
+import asyncio
 import itertools
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -297,3 +298,55 @@ async def test_cleanup_never_touches_other_tools_key_material(hass, fake):
     assert by_node[NODE]["removed_key_sets"] == []
     assert fake.group_key_map(NODE) == [(1, 0x100), (7, 0x1A1 + 0x1000)]
     assert {0x1A1 + 0x1000, 0x2000} <= fake.key_sets[NODE]
+
+
+# --- devices shared with another ecosystem ------------------------------------
+
+
+def _share_group_7(fake):
+    """Another fabric on the device has a group of its own."""
+    path = (NODE, "0/63/0")
+    foreign = {"groupId": 7, "groupKeySetID": 0x1AB, "fabricIndex": fake.fabric + 1}
+    fake.attrs[path] = [*fake.attrs.get(path, []), foreign]
+
+
+@pytest.mark.asyncio
+async def test_joining_does_not_copy_another_fabrics_mapping(hass, fake):
+    _share_group_7(fake)
+    await create_group(hass, 1, "Lights")
+
+    assert (await add_to_group(hass, 1, NODE, 1)).success
+
+    assert fake.group_key_map(NODE) == [(1, 0x100)]
+
+
+@pytest.mark.asyncio
+async def test_leaving_does_not_copy_another_fabrics_mapping(hass, fake):
+    await create_group(hass, 1, "Lights")
+    await create_group(hass, 2, "Lamps")
+    for group_id in (1, 2):
+        assert (await add_to_group(hass, group_id, NODE, 1)).success
+    _share_group_7(fake)
+
+    assert (await remove_from_group(hass, 1, NODE, 1)).success
+
+    assert fake.group_key_map(NODE) == [(2, 0x101)]
+
+
+@pytest.mark.asyncio
+async def test_another_fabrics_mapping_does_not_confirm_ours(hass, fake, monkeypatch):
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _delay: real_sleep(0))
+    path = (NODE, "0/63/0")
+    foreign = {"groupId": 1, "groupKeySetID": 0x100, "fabricIndex": fake.fabric + 1}
+    fake.attrs[path] = [foreign]
+    # Like matter.js, the device only takes the second format.
+    fake.on_write[path] = lambda value: [
+        foreign,
+        *(e for e in value if "groupId" not in e),
+    ]
+    await create_group(hass, 1, "Lights")
+
+    assert (await add_to_group(hass, 1, NODE, 1)).success
+
+    assert fake.group_key_map(NODE) == [(1, 0x100), (1, 0x100)]
