@@ -71,9 +71,9 @@ async def test_wildcard_removal_keeps_cluster_specific_grants():
     current = [ADMIN_ENTRY, _entry(ON_OFF), _entry(None)]
     write = AsyncMock(return_value=ACLProvisioningResult(success=True, message="ok"))
     # Second read is the read-after-write check: the any-cluster grant is gone.
-    get_acl = AsyncMock(side_effect=[current, [ADMIN_ENTRY, _entry(ON_OFF)]])
+    read_acl = AsyncMock(side_effect=[current, [ADMIN_ENTRY, _entry(ON_OFF)]])
     with (
-        patch.object(acl, "get_acl", get_acl),
+        patch.object(acl, "read_acl_from_device", read_acl),
         patch.object(acl, "write_acl", write),
     ):
         result = await remove_acl_entry(

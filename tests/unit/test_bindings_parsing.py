@@ -4,6 +4,8 @@ Tests that bindings with cluster_id=None (any cluster per Matter spec)
 are handled correctly without causing TypeError.
 """
 
+from unittest.mock import MagicMock
+
 from custom_components.matter_binding_helper.matter.bindings import (
     _parse_binding_value,
 )
@@ -46,6 +48,21 @@ class TestParseBindingValueNoneCluster:
         assert len(result) == 1
         assert result[0].cluster_id is None
         assert result[0].target_node_id == 5
+
+    def test_an_entry_without_a_target_is_skipped(self):
+        """A failed write can leave some. They control nothing."""
+        blank = MagicMock(cluster=None, node=None, endpoint=None, group=None)
+        for entry in ({"254": 1}, {"node": None, "fabricIndex": 1}, blank):
+            assert _parse_binding_value(1, 1, [entry]) == []
+
+    def test_parse_dict_binding_with_endpoint_zero(self):
+        """Endpoint 0 is the root endpoint: falsy, but a valid target."""
+        for key in ("Endpoint", "endpoint", "endpointId", "3"):
+            result = _parse_binding_value(
+                node_id=1, endpoint_id=1, binding_value=[{"Node": 5, key: 0}]
+            )
+
+            assert result[0].target_endpoint_id == 0
 
     def test_parse_dict_binding_with_cluster_zero(self):
         """Test parsing dict binding with cluster_id=0 (valid cluster ID)."""

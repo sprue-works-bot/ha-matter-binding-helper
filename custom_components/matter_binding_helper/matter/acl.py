@@ -38,8 +38,10 @@ from .utils import (
     parse_error_type,
 )
 from .wire import (
+    DeviceReadError,
     accessing_fabric_index,
     is_other_fabric,
+    read_own_entries,
     struct_field,
     unwrap_attr,
     unwrap_attr_list,
@@ -247,6 +249,42 @@ async def get_acl(hass: HomeAssistant, node_id: int) -> list[ACLEntry]:
         node_id,
     )
     return acl_entries
+
+
+async def read_acl_from_device(hass: HomeAssistant, node_id: int) -> list[ACLEntry]:
+    """Read our access entries from the device itself, for changing the list.
+
+    The node cache can lag, and an entry that it lacks would be deleted when the
+    list is written back. An entry without all its fields would come back wider: no
+    subjects means everyone. Raises DeviceReadError if the list can't be read, or
+    has such an entry.
+    """
+    if is_demo_mode(hass):
+        return get_demo_acl(node_id)
+    client = get_client(hass)
+    if not client:
+        raise DeviceReadError("Matter client not available")
+    entries: list[ACLEntry] = []
+    for raw in await read_own_entries(client, node_id, ACL_PATH):
+        entry = _parse_acl_entry(raw)
+        if (
+            entry is None
+            or not _has_all_fields(raw, ACL_ENTRY_TAGS)
+            or not all(
+                _has_all_fields(target, ACL_TARGET_TAGS)
+                for target in struct_field(raw, "targets", 4) or []
+            )
+        ):
+            raise DeviceReadError(f"Node {node_id} has an unreadable access entry")
+        entries.append(entry)
+    return entries
+
+
+def _has_all_fields(struct: Any, tags: dict[str, int]) -> bool:
+    """Whether the server sent every field, if only as null."""
+    return isinstance(struct, dict) and all(
+        name in struct or str(tag) in struct for name, tag in tags.items()
+    )
 
 
 def _parse_acl_entry(entry: Any) -> ACLEntry | None:
@@ -851,13 +889,17 @@ async def _verify_acl_write(
     max_attempts = max(1, ACL_VERIFY_TIMEOUT // ACL_VERIFY_INTERVAL)
     entries: list[ACLEntry] = []
     for attempt in range(max_attempts):
-        entries = await get_acl(hass, node_id)
-        if is_applied(entries):
-            return ACLProvisioningResult(
-                success=True,
-                message=f"{operation} verified on device ({len(entries)} entries)",
-                acl_entries_count=len(entries),
-            )
+        try:
+            entries = await read_acl_from_device(hass, node_id)
+        except DeviceReadError as err:
+            _LOGGER.debug("%s: read-back failed: %s", operation, err)
+        else:
+            if is_applied(entries):
+                return ACLProvisioningResult(
+                    success=True,
+                    message=f"{operation} verified on device ({len(entries)} entries)",
+                    acl_entries_count=len(entries),
+                )
         if attempt < max_attempts - 1:
             await asyncio.sleep(ACL_VERIFY_INTERVAL)
 
@@ -902,7 +944,7 @@ async def add_acl_entry(
     """
     try:
         # Get current ACL entries
-        current_entries = await get_acl(hass, node_id)
+        current_entries = await read_acl_from_device(hass, node_id)
 
         # Check if entry already exists
         if acl_entry_exists(
@@ -988,7 +1030,10 @@ async def add_acl_entry(
 
         verified_entries: list[ACLEntry] = []
         for attempt in range(max_attempts):
-            verified_entries = await get_acl(hass, node_id)
+            try:
+                verified_entries = await read_acl_from_device(hass, node_id)
+            except DeviceReadError as err:
+                _LOGGER.debug("add_acl_entry: read-back failed: %s", err)
 
             if acl_entry_exists(
                 verified_entries, source_node_id, target_endpoint_id, cluster_id
@@ -1203,7 +1248,7 @@ async def remove_acl_entry(
     """
     try:
         # Get current ACL entries
-        current_entries = await get_acl(hass, node_id)
+        current_entries = await read_acl_from_device(hass, node_id)
 
         # Filter out entries that match the criteria
         admin_entries: list[ACLEntry] = []
@@ -1360,7 +1405,7 @@ async def provision_group_acl(
     kept first to prevent lockout, mirroring add_acl_entry.
     """
     try:
-        current_entries = await get_acl(hass, node_id)
+        current_entries = await read_acl_from_device(hass, node_id)
 
         if group_acl_entry_exists(
             current_entries, group_id, cluster_id, target_endpoint_id
@@ -1434,7 +1479,7 @@ async def remove_group_acl(
     are preserved first to prevent lockout.
     """
     try:
-        current_entries = await get_acl(hass, node_id)
+        current_entries = await read_acl_from_device(hass, node_id)
 
         admin_entries: list[ACLEntry] = []
         kept_entries: list[ACLEntry] = []

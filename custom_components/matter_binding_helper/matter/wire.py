@@ -139,6 +139,39 @@ def is_other_fabric(entry: Any, fabric_index: int | None) -> bool:
     return index != 0 and index != fabric_index
 
 
+class DeviceReadError(Exception):
+    """A list couldn't be read from the device."""
+
+
+async def read_own_entries(client: Any, node_id: int, attribute_path: str) -> list[Any]:
+    """Read a fabric-scoped list from the device, keeping our fabric's entries.
+
+    For changes that replace the whole list: unlike the node cache, it can't lack
+    an entry that was written moments ago. Raises DeviceReadError if it fails, or
+    if we can't tell which entries are ours.
+    """
+    fabric_index = await accessing_fabric_index(client, node_id)
+    if fabric_index is None:
+        raise DeviceReadError(f"Fabric index of node {node_id} is unknown")
+    try:
+        value = unwrap_attr(
+            await client.read_attribute(node_id=node_id, attribute_path=attribute_path),
+            attribute_path,
+        )
+    except Exception as err:  # any SDK error is a failed read
+        raise DeviceReadError(str(err)) from err
+    if not isinstance(value, list):
+        raise DeviceReadError(
+            f"Unexpected value for {attribute_path}: {type(value).__name__}"
+        )
+    if any(
+        struct_field(entry, FABRIC_INDEX_NAME, FABRIC_INDEX_TAG) is None
+        for entry in value
+    ):
+        raise DeviceReadError(f"{attribute_path} has an entry of an unknown fabric")
+    return [entry for entry in value if not is_other_fabric(entry, fabric_index)]
+
+
 def _encode_fields(
     fields: dict[str, Any],
     tag_map: dict[str, int],
