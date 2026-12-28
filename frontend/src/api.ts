@@ -19,6 +19,8 @@ import type {
   ScheduleTransition,
   CreateAutomationRequest,
   CreateAutomationResponse,
+  BindLightsRequest,
+  BindLightsResult,
 } from "./types";
 
 const DOMAIN = "matter_binding_helper";
@@ -246,6 +248,19 @@ export async function removeFromGroup(
     node_id: nodeId,
     endpoint_id: endpointId,
   });
+}
+
+/**
+ * Bind a switch to several lights through one group, in one step.
+ *
+ * Rejects only if the request can't work, and then nothing was changed. A light
+ * or a switch that fails is part of the result.
+ */
+export async function bindLights(
+  hass: HomeAssistant,
+  request: BindLightsRequest
+): Promise<BindLightsResult> {
+  return hass.callWS({ type: `${DOMAIN}/bind_lights`, ...request });
 }
 
 export async function getEveSchedule(

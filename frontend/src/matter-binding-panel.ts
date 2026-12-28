@@ -39,6 +39,7 @@ import "./components/acl/acl-section";
 import "./components/dialogs/create-binding-dialog";
 import "./components/dialogs/create-group-dialog";
 import "./components/dialogs/manage-group-dialog";
+import "./components/dialogs/bind-room-dialog";
 import "./components/dialogs/confirm-dialog";
 import "./components/dialogs/operation-progress-dialog";
 import "./components/dialogs/create-automation-dialog";
@@ -71,6 +72,7 @@ export class MatterBindingPanel extends LitElement {
   @state() private _activeTab: "overview" | "bindings" | "groups" = "overview";
   @state() private _showCreateDialog = false;
   @state() private _showCreateGroupDialog = false;
+  @state() private _showBindRoomDialog = false;
   @state() private _manageGroup: MatterGroup | null = null;
   @state() private _pendingDeleteGroup: MatterGroup | null = null;
   @state() private _allBindings: BindingWithContext[] = [];
@@ -882,6 +884,19 @@ export class MatterBindingPanel extends LitElement {
     this._showCreateGroupDialog = false;
   }
 
+  private _openBindRoomDialog(): void {
+    this._showBindRoomDialog = true;
+  }
+
+  private _closeBindRoomDialog(e: CustomEvent<{ changed: boolean }>): void {
+    this._showBindRoomDialog = false;
+    if (!e.detail.changed) return;
+    void this._loadGroups();
+    // The lights' access lists changed as well.
+    this._targetACLCache = new Map();
+    this._reloadBindingData();
+  }
+
   private async _handleCreateGroup(
     e: CustomEvent<{ name: string; clusters?: number[]; groupId?: number }>
   ): Promise<void> {
@@ -1153,6 +1168,7 @@ export class MatterBindingPanel extends LitElement {
                   .loading=${this._loading}
                   @group-click=${this._handleGroupClick}
                   @create-group-click=${this._openCreateGroupDialog}
+                  @bind-room-click=${this._openBindRoomDialog}
                   @delete-group=${this._handleDeleteGroup}
                   @repair-groups-click=${this._handleRepairGroups}
                   @cleanup-group-keys-click=${this._handleCleanupGroupKeys}
@@ -1164,6 +1180,14 @@ export class MatterBindingPanel extends LitElement {
           @create-group=${this._handleCreateGroup}
           @cancel=${this._closeCreateGroupDialog}
         ></matter-create-group-dialog>
+        <matter-bind-room-dialog
+          .hass=${this.hass}
+          .open=${this._showBindRoomDialog}
+          .nodes=${this._nodes}
+          @close=${this._closeBindRoomDialog}
+          @open-device=${(e: CustomEvent<{ deviceId: string }>) =>
+            this._navigateToDevice(e.detail.deviceId)}
+        ></matter-bind-room-dialog>
         <matter-manage-group-dialog
           .open=${this._manageGroup !== null}
           .group=${this._manageGroup}

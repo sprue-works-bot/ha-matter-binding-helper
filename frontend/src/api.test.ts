@@ -8,6 +8,7 @@ import {
   createBinding,
   deleteBinding,
   cleanupGroupKeys,
+  bindLights,
 } from "./api";
 import type { HomeAssistant } from "./types";
 
@@ -208,5 +209,27 @@ describe("deleteBinding", () => {
     await deleteBinding(mockHass as unknown as HomeAssistant, 4, 1, 1, 1);
 
     expect(mockHass.callWS.mock.calls[0][0]).not.toHaveProperty("cluster_id");
+  });
+});
+
+describe("bindLights", () => {
+  it("sends the request as it is", async () => {
+    const mockHass = createMockHass();
+    mockHass.callWS.mockResolvedValue({ success: true });
+    const request = {
+      source_node_id: 10,
+      source_endpoint_id: 2,
+      group_id: 5,
+      lights: [{ node_id: 1, endpoint_id: 1 }],
+      replace: [],
+    };
+
+    const result = await bindLights(mockHass as unknown as HomeAssistant, request);
+
+    expect(mockHass.callWS).toHaveBeenCalledWith({
+      type: "matter_binding_helper/bind_lights",
+      ...request,
+    });
+    expect(result).toEqual({ success: true });
   });
 });
