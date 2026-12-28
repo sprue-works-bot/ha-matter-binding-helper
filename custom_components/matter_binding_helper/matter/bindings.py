@@ -1155,25 +1155,17 @@ async def delete_binding(
                         acl_result.message,
                     )
 
-        # Tear down group-auth ACL for a deleted groupcast binding
+        # Revoke the group's access if that was the last binding to it
         elif remove_group and target_group_id is not None and deleted_bindings:
-            for group_cluster_id in _clusters_to_clean(cluster_id, deleted_bindings):
-                _LOGGER.info(
-                    "delete_binding: Tearing down groupcast binding to group %s (%s)",
-                    target_group_id,
-                    format_cluster(group_cluster_id),
+            group_result = await teardown_group_for_binding(
+                hass=hass, group_id=target_group_id
+            )
+            if not group_result.success:
+                _LOGGER.warning(
+                    "delete_binding: group teardown failed: %s "
+                    "(binding was still deleted)",
+                    group_result.message,
                 )
-                group_result = await teardown_group_for_binding(
-                    hass=hass,
-                    group_id=target_group_id,
-                    cluster_id=group_cluster_id,
-                )
-                if not group_result.success:
-                    _LOGGER.warning(
-                        "delete_binding: group teardown failed: %s "
-                        "(binding was still deleted)",
-                        group_result.message,
-                    )
 
         # Verify the binding was deleted if requested
         if verify:

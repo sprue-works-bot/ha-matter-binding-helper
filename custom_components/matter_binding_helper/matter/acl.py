@@ -1464,60 +1464,81 @@ async def provision_group_acl(
         )
 
 
+def narrow_group_acl_entry(
+    entry: ACLEntry, group_id: int, target_endpoint_id: int | None = None
+) -> list[ACLEntry]:
+    """Revoke ``group_id``'s access from ``entry``.
+
+    Returns the entries that replace ``entry``: unchanged when it doesn't match,
+    otherwise the other groups keep every target and, with
+    ``target_endpoint_id``, the group keeps the targets that don't name that
+    endpoint. An entry without subjects admits every group, so it is left alone.
+    """
+    if entry.auth_mode != ACL_AUTH_MODE_GROUP or group_id not in entry.subjects:
+        return [entry]
+    unmatched: list[ACLTarget] = []
+    if target_endpoint_id is not None:
+        unmatched = [t for t in entry.targets if t.endpoint != target_endpoint_id]
+        if len(unmatched) == len(entry.targets):
+            return [entry]
+    narrowed: list[ACLEntry] = []
+    others = [s for s in entry.subjects if s != group_id]
+    if others:
+        narrowed.append(replace(entry, subjects=others))
+    if unmatched:
+        narrowed.append(replace(entry, subjects=[group_id], targets=unmatched))
+    return narrowed
+
+
 @serialized(ACL_PATH)
 async def remove_group_acl(
     hass: HomeAssistant,
     node_id: int,
     group_id: int,
-    cluster_id: int | None = None,
-    wildcard_cluster_only: bool = False,
+    target_endpoint_id: int | None = None,
 ) -> ACLProvisioningResult:
-    """Remove group-auth ACL entries for a group from a device.
+    """Revoke a group's access on a device, or on one endpoint of it.
 
-    With ``wildcard_cluster_only`` only entries granting *any* cluster (the
-    grant a wildcard groupcast binding provisioned) are removed. Admin entries
-    are preserved first to prevent lockout.
+    Admin entries are preserved first to prevent lockout.
     """
     try:
         current_entries = await read_acl_from_device(hass, node_id)
-
-        admin_entries: list[ACLEntry] = []
-        kept_entries: list[ACLEntry] = []
-        removed = 0
-
-        for entry in current_entries:
-            if entry.privilege == ACL_PRIVILEGE_ADMINISTER:
-                admin_entries.append(entry)
-                continue
-            is_group_match = (
-                entry.auth_mode == ACL_AUTH_MODE_GROUP
-                and entry.subjects
-                and group_id in entry.subjects
-            )
-            if is_group_match and wildcard_cluster_only:
-                is_group_match = not entry.targets or any(
-                    t.cluster is None for t in entry.targets
-                )
-            elif is_group_match and cluster_id is not None:
-                is_group_match = not entry.targets or any(
-                    t.cluster is None or t.cluster == cluster_id for t in entry.targets
-                )
-            if is_group_match:
-                removed += 1
-            else:
-                kept_entries.append(entry)
-
-        if removed == 0:
+        admin_entries = [
+            e for e in current_entries if e.privilege == ACL_PRIVILEGE_ADMINISTER
+        ]
+        other_entries = [
+            e for e in current_entries if e.privilege != ACL_PRIVILEGE_ADMINISTER
+        ]
+        kept_entries = [
+            kept
+            for e in other_entries
+            for kept in narrow_group_acl_entry(e, group_id, target_endpoint_id)
+        ]
+        if kept_entries == other_entries:
             return ACLProvisioningResult(
                 success=True,
                 message="No matching group ACL entry found to remove",
                 acl_entries_count=len(current_entries),
             )
 
-        acl_list: list[dict[str, Any]] = [acl_entry_to_dict(e) for e in admin_entries]
-        acl_list.extend(acl_entry_to_dict(e) for e in kept_entries)
+        result = await write_acl(
+            hass, node_id, [acl_entry_to_dict(e) for e in admin_entries + kept_entries]
+        )
+        if not result.success:
+            return result
 
-        return await write_acl(hass, node_id, acl_list)
+        # Wait for it: a grant made right after this must not find the old entry
+        # and conclude that there is nothing to add.
+        return await _verify_acl_write(
+            hass,
+            node_id,
+            lambda now: all(
+                e.privilege == ACL_PRIVILEGE_ADMINISTER
+                or narrow_group_acl_entry(e, group_id, target_endpoint_id) == [e]
+                for e in now
+            ),
+            "remove_group_acl",
+        )
 
     except Exception as err:
         _LOGGER.exception("Error removing group ACL")

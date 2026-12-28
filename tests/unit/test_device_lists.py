@@ -170,6 +170,20 @@ async def test_an_incomplete_access_entry_is_never_written_back(hass, fake, fiel
     assert fake.acl[LAMP] is stored
 
 
+@pytest.mark.asyncio
+async def test_revoking_one_light_keeps_the_rest_of_a_shared_entry(hass, fake):
+    entry = build_group_acl_entry(GROUP, None, 1)
+    other = build_group_acl_entry(GROUP, None, 2)
+    fake.acl[LAMP] = [
+        ADMIN_ENTRY,
+        {**entry, "targets": [*entry["targets"], *other["targets"]]},
+    ]
+
+    assert (await _revoke_group(hass)).success
+
+    assert [t["endpoint"] for t in fake.acl[LAMP][-1]["targets"]] == [2]
+
+
 # --- group keys --------------------------------------------------------------
 
 

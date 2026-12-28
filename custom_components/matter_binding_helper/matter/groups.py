@@ -167,7 +167,21 @@ async def _release_group_key(
     result = await remove_group_key(hass, node_id, group_id, key_set_id)
     if not result.success:
         _LOGGER.warning(
-            "Could not clean up group %s key material on node %s: %s",
+            "Could not release group %s key material on node %s: %s",
+            group_id,
+            node_id,
+            result.message,
+        )
+
+
+async def _revoke_group_access(
+    hass: HomeAssistant, node_id: int, group_id: int, endpoint_id: int | None = None
+) -> None:
+    """Best-effort removal of a group's access from a node, or one endpoint."""
+    result = await remove_group_acl(hass, node_id, group_id, endpoint_id)
+    if not result.success:
+        _LOGGER.warning(
+            "Could not revoke group %s's access on node %s: %s",
             group_id,
             node_id,
             result.message,
@@ -270,6 +284,11 @@ async def delete_group(hass: HomeAssistant, group_id: int) -> GroupOperationResu
                     member["endpoint_id"],
                     err,
                 )
+
+        # The members no longer need the group's access, and devices only have
+        # room for a few entries.
+        for node_id in sorted({m["node_id"] for m in record.members}):
+            await _revoke_group_access(hass, node_id, group_id)
 
         # Drop the group's GroupKeyMap entries and key set from every node that
         # held them (members and groupcast-binding sources); otherwise each
@@ -436,11 +455,16 @@ async def remove_from_group(
         )
 
     updated = await store.async_remove_member(group_id, node_id, endpoint_id)
+    still_member = any(m["node_id"] == node_id for m in updated.members)
+
+    # Revoke the group's access, except for other endpoints that are members.
+    await _revoke_group_access(
+        hass, node_id, group_id, endpoint_id if still_member else None
+    )
 
     # Release the node's key material for this group unless it still needs it:
     # another of its endpoints is still a member, or it sends groupcast to the
     # group via a binding.
-    still_member = any(m["node_id"] == node_id for m in updated.members)
     sources = {b.node_id for b in _group_bindings(client, group_id)}
     if not still_member and node_id not in sources:
         await _release_group_key(hass, node_id, group_id, record.key_set_id)
@@ -539,13 +563,13 @@ async def provision_group_for_binding(
 async def teardown_group_for_binding(
     hass: HomeAssistant,
     group_id: int,
-    cluster_id: int | None,
 ) -> GroupOperationResult:
-    """Remove the per-member group-auth ACL for a deleted groupcast binding.
+    """Revoke the group's access on its members once no binding needs it.
 
-    Conservative: removes only the cluster ACL this binding added. Group key
-    material and Groups.AddGroup membership are left intact (removed only when the
-    group itself is deleted), so other bindings to the same group keep working.
+    Called after deleting a groupcast binding. The access entries belong to the
+    group, not to one switch, so they stay while any switch is bound to it. Group
+    key material and Groups.AddGroup membership are left intact (removed only when
+    the group itself is deleted).
     """
     if is_demo_mode(hass):
         return GroupOperationResult(success=True, message="Demo mode: teardown")
@@ -558,20 +582,18 @@ async def teardown_group_for_binding(
             success=True, message=f"Group {group_id} not found; nothing to tear down"
         )
 
-    for member in record.members:
-        result = await remove_group_acl(
-            hass,
-            member["node_id"],
-            group_id,
-            cluster_id,
-            wildcard_cluster_only=cluster_id is None,
+    client = get_client(hass)
+    if not client:
+        return _client_unavailable()
+
+    if _group_bindings(client, group_id):
+        return GroupOperationResult(
+            success=True,
+            message=f"Kept access for group {group_id}: another binding needs it",
         )
-        if not result.success:
-            _LOGGER.warning(
-                "teardown_group_for_binding: ACL removal failed on node %s: %s",
-                member["node_id"],
-                result.message,
-            )
+
+    for node_id in sorted({m["node_id"] for m in record.members}):
+        await _revoke_group_access(hass, node_id, group_id)
 
     return GroupOperationResult(
         success=True, message=f"Tore down groupcast binding to group {group_id}"
