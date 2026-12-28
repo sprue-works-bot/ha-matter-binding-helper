@@ -41,6 +41,13 @@ def test_device_group_name_clamps_to_16_chars():
     assert device_group_name("") == ""
 
 
+def test_device_group_name_counts_bytes():
+    # The limit is 16 bytes of UTF-8, and a character is never cut in half.
+    assert device_group_name("Kinderzimmer Süd") == "Kinderzimmer Sü"
+    assert device_group_name("リビングルーム") == "リビングル"
+    assert device_group_name("Küche") == "Küche"
+
+
 class FakeStore:
     """In-memory stand-in for homeassistant.helpers.storage.Store."""
 

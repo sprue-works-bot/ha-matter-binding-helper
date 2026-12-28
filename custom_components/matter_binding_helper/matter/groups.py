@@ -58,14 +58,14 @@ def _client_unavailable() -> GroupOperationResult:
     )
 
 
-# Matter limits group names to 16 characters; a longer name makes a device reject
+# Matter limits group names to 16 bytes of UTF-8; a longer name makes a device reject
 # AddGroup with CONSTRAINT_ERROR (0x87). The full name is kept in our registry.
-MAX_GROUP_NAME_LEN = 16
+MAX_GROUP_NAME_BYTES = 16
 
 
 def device_group_name(name: str) -> str:
-    """Clamp a group name to the Matter 16-char limit for on-device storage."""
-    return name[:MAX_GROUP_NAME_LEN]
+    """Clamp a group name to the Matter limit, without cutting a character in half."""
+    return name.encode()[:MAX_GROUP_NAME_BYTES].decode(errors="ignore")
 
 
 def _add_group_command(group_id: int, name: str) -> Any:
