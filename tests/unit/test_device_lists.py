@@ -171,6 +171,24 @@ async def test_an_incomplete_access_entry_is_never_written_back(hass, fake, fiel
 
 
 @pytest.mark.asyncio
+async def test_a_grant_joins_the_groups_own_entry_when_the_list_is_full(hass, fake):
+    """Two lights of one device: Matter only promises room for four entries."""
+    fake.max_acl_entries = 4
+    fake.acl[LAMP] = [
+        ADMIN_ENTRY,
+        SWITCH_ENTRY,
+        build_acl_entry_for_binding(SWITCH + 1, 1, ON_OFF),
+        build_group_acl_entry(GROUP, None, 2),
+    ]
+
+    result = await _grant_group(hass)
+
+    assert result.success, result.message
+    assert _subjects(fake) == [[SWITCH], [SWITCH + 1], [GROUP]]
+    assert [t["endpoint"] for t in fake.acl[LAMP][-1]["targets"]] == [2, 1]
+
+
+@pytest.mark.asyncio
 async def test_revoking_one_light_keeps_the_rest_of_a_shared_entry(hass, fake):
     entry = build_group_acl_entry(GROUP, None, 1)
     other = build_group_acl_entry(GROUP, None, 2)

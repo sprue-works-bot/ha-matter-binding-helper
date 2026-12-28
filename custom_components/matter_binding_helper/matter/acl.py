@@ -1389,6 +1389,37 @@ async def provision_acl_for_binding(
     )
 
 
+# How many targets every device accepts in one entry, per the Matter spec.
+MAX_TARGETS_PER_ENTRY = 3
+
+
+def merge_acl_entries(entries: list[ACLEntry]) -> list[ACLEntry]:
+    """Grant exactly the same access with fewer entries, where possible.
+
+    Each binding got an entry of its own, and a device may only have room for four.
+    Entries that differ in nothing but their targets can share one. All of them have
+    to be ours: a new entry has no fabric index yet, so that is not compared.
+    """
+    merged: list[ACLEntry] = []
+    for entry in entries:
+        for i, other in enumerate(merged):
+            targets = other.targets + [
+                t for t in entry.targets if t not in other.targets
+            ]
+            if (
+                entry.targets  # none means the whole node, so nothing can be added
+                and other.targets
+                and len(targets) <= MAX_TARGETS_PER_ENTRY
+                and replace(entry, targets=[], fabric_index=0)
+                == replace(other, targets=[], fabric_index=0)
+            ):
+                merged[i] = replace(other, targets=targets)
+                break
+        else:
+            merged.append(entry)
+    return merged
+
+
 @serialized(ACL_PATH)
 async def provision_group_acl(
     hass: HomeAssistant,
@@ -1402,7 +1433,8 @@ async def provision_group_acl(
     Adds an ACL entry granting the group (authMode=Group, subject=group_id)
     operate access to the cluster, so the device accepts groupcast commands.
     Idempotent: skips if an equivalent entry already exists. Admin entries are
-    kept first to prevent lockout, mirroring add_acl_entry.
+    kept first to prevent lockout, mirroring add_acl_entry. If the device refuses
+    the entry, its list may be full, so that is tried again with entries merged.
     """
     try:
         current_entries = await read_acl_from_device(hass, node_id)
@@ -1430,10 +1462,6 @@ async def provision_group_acl(
             e for e in current_entries if e.privilege != ACL_PRIVILEGE_ADMINISTER
         ]
 
-        acl_list: list[dict[str, Any]] = [acl_entry_to_dict(e) for e in admin_entries]
-        acl_list.extend(acl_entry_to_dict(e) for e in other_entries)
-        acl_list.append(build_group_acl_entry(group_id, cluster_id, target_endpoint_id))
-
         _LOGGER.info(
             "provision_group_acl: adding group ACL on node %s for group %s cluster %s",
             node_id,
@@ -1441,18 +1469,49 @@ async def provision_group_acl(
             format_cluster(cluster_id),
         )
 
-        write_result = await write_acl(hass, node_id, acl_list)
-        if not write_result.success:
-            return write_result
+        async def _write(entries: list[ACLEntry]) -> ACLProvisioningResult:
+            result = await write_acl(
+                hass, node_id, [acl_entry_to_dict(e) for e in admin_entries + entries]
+            )
+            if not result.success:
+                return result
+            return await _verify_acl_write(
+                hass,
+                node_id,
+                lambda now: group_acl_entry_exists(
+                    now, group_id, cluster_id, target_endpoint_id
+                ),
+                "provision_group_acl",
+            )
 
-        return await _verify_acl_write(
-            hass,
-            node_id,
-            lambda entries: group_acl_entry_exists(
-                entries, group_id, cluster_id, target_endpoint_id
-            ),
-            "provision_group_acl",
+        new_entry = ACLEntry(
+            privilege=get_cluster_privilege(cluster_id),
+            auth_mode=ACL_AUTH_MODE_GROUP,
+            subjects=[group_id],
+            targets=[ACLTarget(cluster=cluster_id, endpoint=target_endpoint_id)],
+            fabric_index=0,  # the device sets it
         )
+        entries = [*other_entries, new_entry]
+        merged_entries = merge_acl_entries(entries)
+        result = await _write(entries)
+        if (
+            not result.success
+            and result.error_type
+            not in (
+                OperationErrorType.DEVICE_UNAVAILABLE,
+                OperationErrorType.DEVICE_TIMEOUT,
+            )
+            and len(merged_entries) < len(entries)
+        ):
+            _LOGGER.info(
+                "provision_group_acl: trying again on node %s with %d entries merged "
+                "into %d",
+                node_id,
+                len(entries),
+                len(merged_entries),
+            )
+            result = await _write(merged_entries)
+        return result
 
     except Exception as err:
         _LOGGER.exception("Error provisioning group ACL")
