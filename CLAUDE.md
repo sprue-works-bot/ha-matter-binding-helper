@@ -91,6 +91,7 @@ The `matter.sh` script connects to a real HA instance via WebSocket (credentials
   - `client.py` (client protocol/factory), `connection.py` (optional direct Matter server connection), `wire.py` (wire-format helpers for fabric-scoped list attributes across Matter server backends)
   - `nodes.py` (node discovery/info), `bindings.py` (Binding cluster CRUD), `acl.py` (ACL read/write/provisioning)
   - `groups.py`, `group_keys.py`, `group_store.py`, `group_entities.py` (groupcast groups, key provisioning, persistence, group entity logic)
+  - `room_binding.py` (binds a switch to a room's lights in one step), `locks.py` (one change at a time per list on a device)
   - `thermostat.py`, `proprietary.py` (thermostat schedules, vendor-specific attributes)
   - `ha_registry.py` (HA device/entity/area registry bridge), `models.py` (data classes), `demo.py` (demo mode mock data), `utils.py`
 - **`light.py`, `switch.py`, `group_entity.py`**: Group entity platforms; **`sensor.py`, `proprietary_sensors.py`**: sensor platforms
@@ -100,6 +101,8 @@ The `matter.sh` script connects to a real HA instance via WebSocket (credentials
 ### Frontend (TypeScript/Lit)
 
 - **`frontend/src/matter-binding-panel.ts`**: Main Lit component, renders node list and binding management UI
+- **`frontend/src/components/`**: Tabs, cards and dialogs that the panel uses
+- **`frontend/src/*-logic.ts`, `room-binding-run.ts`**: Pure logic behind the UI, tested without rendering (`room-binding-logic.ts` picks a room's lights and the bindings to replace, `room-binding-run.ts` follows one run and its retries)
 - **`frontend/src/api.ts`**: WebSocket API client wrapper
 - **`frontend/src/types.ts`**: TypeScript types plus cluster/device type name lookup tables
 - Built output goes to `custom_components/matter_binding_helper/frontend/`
@@ -142,6 +145,16 @@ The `matter.sh` script connects to a real HA instance via WebSocket (credentials
 - When creating a binding from Node A → Node B, an ACL entry must be added to Node B allowing Node A to operate
 - The UI automatically provisions ACLs when creating bindings (`provision_acl=true`)
 - "Repair ACL" feature fixes bindings created before automatic ACL provisioning was added
+
+### Group Bindings
+
+- A light obeys a group only with all three: the group's key, membership of the group, and an ACL entry whose subject is the group. A light that joins later needs the access that the group's bindings need. `add_to_group` adds a light even if that access fails, and says so. `bind_lights` only lets a light join once it has access.
+- A binding with no cluster ("Any Cluster", `cluster_id` is `None`) covers all clusters. Code that filters bindings by cluster has to handle it.
+- A light that a switch reaches twice (through a group and one-to-one, or through two groups) gets a toggle twice, which cancels out. Remove the old binding once the light obeys the group.
+- The Matter server's node data can lag behind a write. Access lists, key mappings and bindings are written whole, so read them from the device before a change (`read_own_entries`, `read_*_from_device`): an entry that the cache lacks would be deleted. Don't write anything if an entry wasn't read completely, since an access entry without its subjects would then admit everyone. Check the change there too, since an outdated cache can confirm one that the device refused.
+- `write_fabric_scoped_list` tries two formats. With matter.js the first one can leave blank entries on the device (no node, no group). They control nothing, so reading bindings skips them.
+- Creating, deleting or replacing bindings waits for the node data to show the change (`wait_for_node_cache`), so `_group_bindings` can find a group's switches there. Don't ask every device instead: battery switches answer slowly, and some devices list the Binding cluster but can't serve it.
+- All of this is built for one person who changes things through one Home Assistant. Devices may be offline, refuse a write or have a full list, and other ecosystems have entries of their own on them. A write that can't be confirmed is reported as failed, not repaired. The one exception is `replace_bindings`, which writes a switch's old bindings back once, so that it isn't left controlling nothing.
 
 ### HA Device Registry Integration
 
