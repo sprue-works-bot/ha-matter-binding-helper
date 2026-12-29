@@ -104,22 +104,22 @@ impl BindingHandler {
                         .fabric_index(Some(entry.fabric_idx))?
                         .end()?;
                 }
-                arr_builder.end()
+                Ok(arr_builder.end()?)
             }
             ArrayAttributeRead::ReadOne(index, builder) => {
                 let entry = filtered
                     .get(index as usize)
                     .ok_or(ErrorCode::ConstraintError)?;
 
-                builder
+                Ok(builder
                     .node(entry.node)?
                     .group(entry.group)?
                     .endpoint(entry.endpoint)?
                     .cluster(entry.cluster)?
                     .fabric_index(Some(entry.fabric_idx))?
-                    .end()
+                    .end()?)
             }
-            ArrayAttributeRead::ReadNone(builder) => builder.end(),
+            ArrayAttributeRead::ReadNone(builder) => Ok(builder.end()?),
         }
     }
 
